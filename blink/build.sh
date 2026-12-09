@@ -11,7 +11,10 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BLINK_DIR="$REPO_ROOT/blink"
 SRC_DIR="$REPO_ROOT/blink-src"
 OUT_DIR="$REPO_ROOT/blink-wasm"
-BLINK_COMMIT="main"
+# Pinned: blink-wasm.patch is made against this upstream commit. Building
+# from upstream main broke on 2026-12-08, when 33 new commits changed the
+# files the patch touches. Moving the pin means reworking the patch first.
+BLINK_COMMIT="f006a4fc6f9b8de9272504fdff0dbbe5ce5dc580"
 
 # ── 1. Clone blink source ────────────────────────────────────────────────────
 if [ ! -d "$SRC_DIR/.git" ]; then
@@ -36,6 +39,8 @@ fi
 # em_reset_getopt comment for why blink's C globals need this at all).
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"
+git cat-file -e "$BLINK_COMMIT^{commit}" 2>/dev/null || git fetch -q origin
+git checkout -q -f --detach "$BLINK_COMMIT"
 git checkout blink/close.c blink/debug.c blink/errno.c blink/errno.h \
             blink/fds.c blink/fds.h blink/machine.c blink/machine.h \
             blink/memorymalloc.c blink/open.c blink/pipe.c blink/realpath.c \
