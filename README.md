@@ -223,6 +223,7 @@ back. Unknown hosts get a 403.
 ```sh
 bun test/contract.spec.mjs             # window.vm contract + writeFile-install
 bun test/dist-smoke.spec.mjs           # packaging: cold boot, buildId etag, snapshot
+bun test/pipes-and-numbers.spec.mjs    # pipes look like pipes; decimals print right
 bun test/stress.spec.mjs               # sustained-load soak (ITERS=N)
 bun test/fiber-selftest.spec.mjs       # scheduler Phase 1: Emscripten Fibers
 bun test/phase2-selftest.spec.mjs      # Phase 2: two Machines, one System

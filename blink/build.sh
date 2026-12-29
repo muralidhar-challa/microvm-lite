@@ -11,10 +11,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BLINK_DIR="$REPO_ROOT/blink"
 SRC_DIR="$REPO_ROOT/blink-src"
 OUT_DIR="$REPO_ROOT/blink-wasm"
-# Pinned: blink-wasm.patch is made against this upstream commit. Building
-# from upstream main broke on 2026-12-08, when 33 new commits changed the
-# files the patch touches. Moving the pin means reworking the patch first.
-BLINK_COMMIT="f006a4fc6f9b8de9272504fdff0dbbe5ce5dc580"
+# Pinned: the patches in blink/patches/ are made against this upstream
+# commit. Moving the pin means checking that they still apply.
+BLINK_COMMIT="5d4016be77e8b9284dbf0e73e46b07d3a0484624"
 
 # ── 1. Clone blink source ────────────────────────────────────────────────────
 if [ ! -d "$SRC_DIR/.git" ]; then
@@ -37,15 +36,17 @@ fi
 # and em_reset_children() (clears blink's own child-status table between
 # top-level commands in this long-lived worker — see stubs.c's
 # em_reset_getopt comment for why blink's C globals need this at all).
+#
+# pipe-semantics.patch: pipes are temp files here, so lseek() worked on them and
+# fstat() called them regular files. Programs that probe for a pipe (tail) then
+# read nothing. With it, lseek() fails with ESPIPE and fstat() reports a FIFO.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"
 git cat-file -e "$BLINK_COMMIT^{commit}" 2>/dev/null || git fetch -q origin
 git checkout -q -f --detach "$BLINK_COMMIT"
-git checkout blink/close.c blink/debug.c blink/errno.c blink/errno.h \
-            blink/fds.c blink/fds.h blink/machine.c blink/machine.h \
-            blink/memorymalloc.c blink/open.c blink/pipe.c blink/realpath.c \
-            blink/syscall.c blink/syscall.h blink/blink.c blink/throw.c 2>/dev/null || true
-git apply "$BLINK_DIR/patches/blink-wasm.patch"
+for p in blink-wasm pipe-semantics; do
+  git apply "$BLINK_DIR/patches/$p.patch"
+done
 
 # ── 3. Copy our shell template and build config ──────────────────────────────
 echo "[3/6] Copying custom files..."
@@ -68,7 +69,7 @@ cp "$BLINK_DIR/config.h" "$SRC_DIR/config.h"
 
 cd "$SRC_DIR"
 emcc \
-  $(ls blink/*.c | grep -vE 'blinkenlights|cga\.c|mda\.c|panel\.c|ppc\.c|xnu\.c|jit\.c|jitflush\.c|magikarp|ancillary|sysinfo|statfs|cpucount|mkfifo|devfs|procfs|pty|ioctl|realpath|seekdir|memccpy|mkfifoat|wcwidth|vasprintf|oneoff') \
+  $(ls blink/*.c | grep -vE 'blinkenlights|cga\.c|mda\.c|panel\.c|ppc\.c|xnu\.c|/jit\.c|jitflush\.c|magikarp|ancillary|sysinfo|statfs|cpucount|mkfifo|devfs|procfs|pty|ioctl|seekdir|memccpy|mkfifoat|wcwidth|vasprintf|oneoff') \
   "$BLINK_DIR/stubs.c" \
   "$BLINK_DIR/mvl_sched.c" \
   "$BLINK_DIR/mvl_sched_phase2_test.c" \
@@ -77,7 +78,7 @@ emcc \
   -o "$OUT_DIR/blink.js" \
   -DNDEBUG \
   "-DBUILD_MODE=\"wasm\"" "-DBUILD_TOOLCHAIN=\"emcc\"" \
-  "-DBLINK_COMMITS=\"0\"" "-DBLINK_GITSHA=\"local\"" \
+  "-DBLINK_COMMITS=\"0\"" "-DBLINK_GITSHA=\"$BLINK_COMMIT\"" \
   "-DBUILD_TIMESTAMP=\"now\"" "-DCONFIG_ARGUMENTS=\"\"" \
   -O2 \
   -s ALLOW_MEMORY_GROWTH=1 \
@@ -114,7 +115,12 @@ if [ ! -d "$TOYBOX_DIR" ]; then
   curl -L "https://landley.net/toybox/downloads/toybox-$TOYBOX_VER.tar.gz" | tar xz -C /tmp
 fi
 cd "$TOYBOX_DIR"
+# toybox rewrites .config from its defaults when generated/Config.in is newer,
+# which silently drops every applet that defaults to "n" (tr, diff, gzip, awk).
+# So generate that file first, then put our config in place.
+SED=gsed bash scripts/genconfig.sh
 cp "$BLINK_DIR/toybox.config" .config
+touch .config
 # -idirafter: some enabled applets (rfkill, tunctl) pull real Linux uapi
 # headers (linux/rfkill.h, linux/if_tun.h) that musl-gcc's own specs
 # deliberately don't expose (avoiding glibc header contamination). Those
@@ -130,6 +136,9 @@ CROSS_COMPILE=x86_64-linux-musl- SED=gsed LDFLAGS="-static" \
   CFLAGS="-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
   LDOPTIMIZE="-Wl,--gc-sections -Wl,--as-needed" \
   make -j"$(sysctl -n hw.logicalcpu 2>/dev/null || nproc)"
+for a in TR DIFF GZIP AWK TAIL; do
+  grep -q "^#define CFG_$a 1" generated/config.h || { echo "toybox was built without $a" >&2; exit 1; }
+done
 chmod 755 toybox
 x86_64-linux-musl-strip toybox
 cp toybox "$OUT_DIR/toybox"

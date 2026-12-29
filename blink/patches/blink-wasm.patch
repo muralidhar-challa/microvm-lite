@@ -1,8 +1,8 @@
 diff --git a/blink/blink.c b/blink/blink.c
-index 3571b61..06da822 100644
+index dac31ca..bf27e15 100644
 --- a/blink/blink.c
 +++ b/blink/blink.c
-@@ -215,10 +215,23 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
+@@ -246,10 +246,23 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
    if (!old) {
      // this is the first time a program is being loaded
      LoadProgram(m, execfn, prog, argv, envp, NULL);
@@ -26,7 +26,7 @@ index 3571b61..06da822 100644
      ProgramLimit(m->system, RLIMIT_NOFILE, RLIMIT_NOFILE_LINUX);
    } else {
  #ifdef HAVE_JIT
-@@ -356,7 +369,24 @@ void exit(int status) {
+@@ -401,7 +414,24 @@ void exit(int status) {
  }
  #endif
  
@@ -52,10 +52,10 @@ index 3571b61..06da822 100644
    GetStartDir();
  #ifndef NDEBUG
 diff --git a/blink/close.c b/blink/close.c
-index daf01d6..d951e7a 100644
+index 93f91bb..1cf8e9f 100644
 --- a/blink/close.c
 +++ b/blink/close.c
-@@ -36,10 +36,21 @@
+@@ -35,10 +35,21 @@
  static int CloseFd(struct Fd *fd) {
    int rc;
    unassert(fd->cb);
@@ -78,7 +78,7 @@ index daf01d6..d951e7a 100644
    }
    FreeFd(fd);
    return rc;
-@@ -56,6 +67,25 @@ static int CloseFds(struct Dll *fds) {
+@@ -55,6 +66,25 @@ static int CloseFds(struct Dll *fds) {
    return rc;
  }
  
@@ -102,8 +102,8 @@ index daf01d6..d951e7a 100644
 +#endif
 +
  static int FinishClose(struct Machine *m, int rc) {
-   if (rc == -1 && errno == EINTR && !CheckInterrupt(m, true)) rc = 0;
-   return rc;
+   if (rc == -1 && errno == EINTR && !CheckInterrupt(m, true))
+     rc = 0;
 @@ -63,6 +93,10 @@ static int FinishClose(struct Machine *m, int rc) {
  
  int SysClose(struct Machine *m, i32 fildes) {
@@ -116,10 +116,10 @@ index daf01d6..d951e7a 100644
    if ((fd = GetFd(&m->system->fds, fildes))) {
      dll_remove(&m->system->fds.list, &fd->elem);
 diff --git a/blink/debug.c b/blink/debug.c
-index de759a1..bd6d961 100644
+index d019f05..c2434af 100644
 --- a/blink/debug.c
 +++ b/blink/debug.c
-@@ -27,6 +27,10 @@
+@@ -26,6 +26,10 @@
  #include <sys/stat.h>
  #include <sys/types.h>
  #include <unistd.h>
@@ -127,9 +127,9 @@ index de759a1..bd6d961 100644
 +#include <execinfo.h>
 +#include <stdlib.h>
 +#endif
- 
- #include "blink/assert.h"
- #include "blink/builtin.h"
+ #include "assert.h"
+ #include "builtin.h"
+ #include "bus.h"
 @@ -90,6 +94,19 @@ const char *GetBlinkBacktrace(void) {
      }
    }
@@ -151,10 +151,10 @@ index de759a1..bd6d961 100644
    return "<blink backtrace unavailable>";
  #endif
 diff --git a/blink/errno.c b/blink/errno.c
-index 8f7515e..4c8c04a 100644
+index b935b4f..6482f57 100644
 --- a/blink/errno.c
 +++ b/blink/errno.c
-@@ -35,6 +35,22 @@ long einval(void) {
+@@ -33,6 +33,22 @@ long einval(void) {
    return ReturnErrno(EINVAL);
  }
  
@@ -193,10 +193,10 @@ index 42d0955..91b588e 100644
  long enoent(void);
  long enomem(void);
 diff --git a/blink/fds.c b/blink/fds.c
-index dbb19df..9abcc18 100644
+index 27770c7..bd331ad 100644
 --- a/blink/fds.c
 +++ b/blink/fds.c
-@@ -48,6 +48,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
+@@ -46,6 +46,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
        dll_init(&fd->elem);
        fd->cb = &kFdCbHost;
        fd->fildes = fildes;
@@ -204,9 +204,9 @@ index dbb19df..9abcc18 100644
        fd->oflags = oflags;
        unassert(!pthread_mutex_init(&fd->lock, 0));
        dll_make_first(&fds->list, &fd->elem);
-@@ -67,11 +68,28 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
-       fd2->socktype = fd->socktype;
+@@ -66,11 +67,28 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
        fd2->norestart = fd->norestart;
+       fd2->linkable = fd->linkable;
        memcpy(&fd2->saddr, &fd->saddr, sizeof(fd->saddr));
 +      // Every duplicate of a pipe's write end (fork's fd-table copy, or a
 +      // real dup()/dup2()/dup3()/fcntl(F_DUPFD) — ForkFd is the one path all
@@ -234,10 +234,10 @@ index dbb19df..9abcc18 100644
    bool lru;
    struct Dll *e;
 diff --git a/blink/fds.h b/blink/fds.h
-index 6fbaabf..940606e 100644
+index 29673f3..65eff7b 100644
 --- a/blink/fds.h
 +++ b/blink/fds.h
-@@ -17,6 +17,26 @@
+@@ -16,6 +16,26 @@
  
  struct winsize;
  
@@ -264,7 +264,7 @@ index 6fbaabf..940606e 100644
  struct FdCb {
    int (*close)(int);
    ssize_t (*readv)(int, const struct iovec *, int);
-@@ -29,7 +49,28 @@ struct FdCb {
+@@ -28,7 +48,28 @@ struct FdCb {
  };
  
  struct Fd {
@@ -312,12 +312,12 @@ index 6fbaabf..940606e 100644
  void UnlockFd(struct Fd *);
  int CountFds(struct Fds *);
 diff --git a/blink/machine.c b/blink/machine.c
-index ad309eb..fc53cca 100644
+index 3e35e22..62538d0 100644
 --- a/blink/machine.c
 +++ b/blink/machine.c
-@@ -56,6 +56,10 @@
- #include "blink/x86.h"
- #include "blink/xlat.h"
+@@ -54,6 +54,10 @@
+ #include "x86.h"
+ #include "xlat.h"
  
 +#ifdef __EMSCRIPTEN__
 +#include "mvl_dispatch.h"
@@ -326,7 +326,7 @@ index ad309eb..fc53cca 100644
  _Thread_local siginfo_t g_siginfo;
  _Thread_local struct Machine *g_machine;
  
-@@ -2246,6 +2250,13 @@ void Actor(struct Machine *mm) {
+@@ -2446,6 +2450,13 @@ void Actor(struct Machine *mm) {
      } else {
        CheckForSignals(m);
      }
@@ -340,7 +340,7 @@ index ad309eb..fc53cca 100644
    }
  }
  
-@@ -2272,6 +2283,67 @@ void Blink(struct Machine *m) {
+@@ -2473,6 +2484,67 @@ void Blink(struct Machine *m) {
    }
  }
  
@@ -407,12 +407,12 @@ index ad309eb..fc53cca 100644
 +
  void HandleFatalSystemSignal(struct Machine *m, const siginfo_t *si) {
    int sig;
-   RestoreIp(m);
+   u64 pte;
 diff --git a/blink/machine.h b/blink/machine.h
-index be17a8a..53c02a1 100644
+index 970df43..a5f53a9 100644
 --- a/blink/machine.h
 +++ b/blink/machine.h
-@@ -97,6 +97,12 @@
+@@ -98,6 +98,12 @@
  #define PAGE_RSRV  0x0000000000000200  // PAGE_TA bits havent been chosen yet
  #define PAGE_HOST  0x0000000000000400  // PAGE_TA bits point to system memory
  #define PAGE_MAP   0x0000000000000800  // PAGE_TA bits are a linear host mmap
@@ -425,7 +425,7 @@ index be17a8a..53c02a1 100644
  #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
  #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
  #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
-@@ -449,11 +455,35 @@ struct Machine {               //
+@@ -479,6 +485,18 @@ struct Machine {               //
    sigset_t spawn_sigmask;                //
    struct Dll elem;                       //
    struct SmcQueue smcqueue;              //
@@ -444,7 +444,9 @@ index be17a8a..53c02a1 100644
    struct OpCache opcache[1];             //
  };  //
  
- extern struct HostPages g_hostpages;
+@@ -491,6 +509,18 @@ void UnlockRdrand(void);
+ void LockJitGlobals(void);
+ void UnlockJitGlobals(void);
  extern _Thread_local siginfo_t g_siginfo;
 +#ifdef __EMSCRIPTEN__
 +// Process-wide child-pid allocator (CHILD-PID-COLLISION-BUG.md). Real fork()
@@ -461,7 +463,7 @@ index be17a8a..53c02a1 100644
  extern _Thread_local struct Machine *g_machine;
  extern const nexgen32e_f kConvert[3];
  extern const nexgen32e_f kSax[3];
-@@ -466,6 +496,9 @@ struct Machine *NewMachine(struct System *, struct Machine *);
+@@ -503,6 +533,9 @@ struct Machine *NewMachine(struct System *, struct Machine *);
  i64 AreAllPagesUnlocked(struct System *) nosideeffect;
  bool IsOrphan(struct Machine *) nosideeffect;
  _Noreturn void Blink(struct Machine *);
@@ -472,11 +474,11 @@ index be17a8a..53c02a1 100644
  void Jitter(P, const char *, ...);
  void FreeMachine(struct Machine *);
 diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
-index 7d5cc93..3260232 100644
+index 29e29d1..ceba936 100644
 --- a/blink/memorymalloc.c
 +++ b/blink/memorymalloc.c
-@@ -405,7 +405,21 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
-   m->thread = pthread_self();
+@@ -443,7 +443,21 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
+   m->hasthread = !parent;
    Write32(m->sigaltstack.flags, SS_DISABLE_LINUX);
    if (parent) {
 +#ifdef __EMSCRIPTEN__
@@ -497,7 +499,7 @@ index 7d5cc93..3260232 100644
    } else {
      // TODO(jart): We shouldn't be doing system calls in an allocator.
      m->tid = m->system->pid;
-@@ -627,6 +641,32 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
+@@ -668,6 +682,32 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
    u8 *page;
    long pagesize;
    unassert(entry & PAGE_V);
@@ -527,26 +529,26 @@ index 7d5cc93..3260232 100644
 +    return false;
 +  }
 +#endif
-   if (entry & PAGE_FILE) UnmarkFilePage(s, virt);
+   if (entry & PAGE_FILE)
+     UnmarkFilePage(s, virt);
    if (!(entry & PAGE_XD) && !(entry & PAGE_RSRV)) {
-     *executable_code_was_made_non_executable = true;
 diff --git a/blink/open.c b/blink/open.c
-index f717c07..5bf5f43 100644
+index 34c898a..a2e4a4f 100644
 --- a/blink/open.c
 +++ b/blink/open.c
-@@ -122,6 +122,10 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
-   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
-   if (!(path = LoadStr(m, pathaddr))) return -1;
-   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
+@@ -302,6 +302,10 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
+   if (fildes != -1 && (oflags & O_DIRECT_LINUX)) {
+     unassert(!fcntl(fildes, F_NOCACHE, 1));
+   }
++#endif
 +#ifdef MVL_NATIVE_DEBUG
 +  extern FILE *g_mvldbg;
 +  fprintf(g_mvldbg, "[SysOpenat] m=%p path=%s -> fildes=%d\n", (void *)m, path, fildes);
-+#endif
+ #endif
    if (fildes != -1) {
      if (fildes >= lim) {
-       close(fildes);
 diff --git a/blink/pipe.c b/blink/pipe.c
-index 011e442..11d21ff 100644
+index c1bcc34..9d9202e 100644
 --- a/blink/pipe.c
 +++ b/blink/pipe.c
 @@ -18,6 +18,8 @@
@@ -559,9 +561,9 @@ index 011e442..11d21ff 100644
  #include <sys/stat.h>
  #include <sys/types.h>
 @@ -51,6 +53,63 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
-     return efault();
    }
-   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+   if (!(lim = GetFileDescriptorLimit(m->system)))
+     return emfile();
 +#ifdef __EMSCRIPTEN__
 +  // File-backed pipe for the run-to-completion process model (WebAssembly has
 +  // no host fork). A real pipe deadlocks here: pipeline stages can't run
@@ -622,23 +624,11 @@ index 011e442..11d21ff 100644
  #ifdef HAVE_PIPE2
    if ((rc = VfsPipe2(fds, (oflags = XlatOpenFlags(flags)))) != -1) {
  #else
-diff --git a/blink/realpath.c b/blink/realpath.c
-index 8999ef5..be3c087 100644
---- a/blink/realpath.c
-+++ b/blink/realpath.c
-@@ -32,6 +32,7 @@
- #include <unistd.h>
- 
- #include "blink/limits.h"
-+#include "blink/string.h"
- #include "blink/util.h"
- 
- // clang-format off
 diff --git a/blink/syscall.c b/blink/syscall.c
-index 34cc01c..3c57bf1 100644
+index 77bb45d..974eeec 100644
 --- a/blink/syscall.c
 +++ b/blink/syscall.c
-@@ -87,8 +87,13 @@
+@@ -85,8 +85,13 @@
  #include <sys/prctl.h>
  #endif
  
@@ -652,7 +642,7 @@ index 34cc01c..3c57bf1 100644
  #endif
  
  #ifdef __HAIKU__
-@@ -159,8 +164,8 @@ int em_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+@@ -158,8 +163,8 @@ int em_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
  }
  
  ssize_t em_readv(int fd, const struct iovec *iov, int iovcnt) {
@@ -663,7 +653,7 @@ index 34cc01c..3c57bf1 100644
      struct pollfd pfd;
      pfd.fd = fd;
      pfd.events = POLLIN;
-@@ -349,9 +354,37 @@ static void ClearChildTid(struct Machine *m) {
+@@ -356,9 +361,37 @@ static void ClearChildTid(struct Machine *m) {
  #endif
  }
  
@@ -701,7 +691,7 @@ index 34cc01c..3c57bf1 100644
    if (m->system->isfork) {
  #ifndef NDEBUG
      if (FLAG_statistics) {
-@@ -394,11 +427,29 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
+@@ -401,11 +434,29 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
      FreeMachine(m);
      pthread_exit(EXIT_SUCCESS);
    }
@@ -731,7 +721,7 @@ index 34cc01c..3c57bf1 100644
  static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
    int pid, newpid = 0;
    _Atomic(int) *ctid_ptr;
-@@ -483,6 +534,810 @@ static int SysVfork(struct Machine *m) {
+@@ -505,6 +556,810 @@ static int SysVfork(struct Machine *m) {
    // TODO: Parent should be stopped while child is running.
    return SysFork(m);
  }
@@ -1542,7 +1532,7 @@ index 34cc01c..3c57bf1 100644
  
  static void *OnSpawn(void *arg) {
    int rc;
-@@ -498,20 +1353,22 @@ static void *OnSpawn(void *arg) {
+@@ -523,19 +1378,22 @@ static void *OnSpawn(void *arg) {
    Blink(m);
  }
  
@@ -1553,7 +1543,6 @@ index 34cc01c..3c57bf1 100644
    int tid;
 -  int err;
    int ignored;
--  pthread_t thread;
    unsigned supported;
    unsigned mandatory;
    sigset_t ss, oldss;
@@ -1569,15 +1558,15 @@ index 34cc01c..3c57bf1 100644
    THR_LOGF("pid=%d tid=%d SysSpawn", m->system->pid, m->tid);
    if ((flags & 255) != 0 && (flags & 255) != SIGCHLD_LINUX) {
      LOGF("unsupported clone() signal: %" PRId64, flags & 255);
-@@ -567,6 +1424,7 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
+@@ -591,6 +1449,7 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
    Put64(m2->ax, 0);
    Put64(m2->sp, stack);
    m2->spawn_sigmask = oldss;
 +#ifdef HAVE_THREADS
    unassert(!pthread_attr_init(&attr));
    unassert(!pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED));
-   err = pthread_create(&thread, &attr, OnSpawn, m2);
-@@ -576,6 +1434,18 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
+   // m2 is already in the machines list, where other threads may look up
+@@ -605,6 +1464,18 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
      unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
      return eagain();
    }
@@ -1596,7 +1585,7 @@ index 34cc01c..3c57bf1 100644
    if (flags & CLONE_PARENT_SETTID_LINUX) {
      atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
    }
-@@ -601,7 +1471,7 @@ static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
+@@ -630,7 +1501,7 @@ static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
      return enosys();
  #endif
    }
@@ -1605,17 +1594,10 @@ index 34cc01c..3c57bf1 100644
    return SysSpawn(m, flags, stack, ptid, ctid, tls, func);
  #else
    LOGF("threading support disabled");
-@@ -717,13 +1587,35 @@ static int SysFutexWait(struct Machine *m,  //
+@@ -747,6 +1618,27 @@ static int SysFutexWait(struct Machine *m,  //
      if (Load32(mem) != expect) {
        rc = 0;
      } else {
--      tick = AddTime(tick, FromMilliseconds(kPollingMs));
--      if (CompareTime(tick, deadline) > 0) tick = deadline;
--      rc = pthread_cond_timedwait(&f->cond, &f->lock, &tick);
--      if (rc == ETIMEDOUT) {
--        THR_LOGF("futex wait timed out");
--      } else {
--        THR_LOGF("futex wait returned %s", DescribeHostErrno(rc));
 +#ifdef __EMSCRIPTEN__
 +      if (g_mvl_sched_active) {
 +        // Real CLONE_THREAD support (SCHEDULER-DESIGN.md, Phase 3):
@@ -1637,26 +1619,28 @@ index 34cc01c..3c57bf1 100644
 +      } else
 +#endif
 +      {
-+        tick = AddTime(tick, FromMilliseconds(kPollingMs));
-+        if (CompareTime(tick, deadline) > 0) tick = deadline;
-+        rc = pthread_cond_timedwait(&f->cond, &f->lock, &tick);
-+        if (rc == ETIMEDOUT) {
-+          THR_LOGF("futex wait timed out");
-+        } else {
-+          THR_LOGF("futex wait returned %s", DescribeHostErrno(rc));
-+        }
+       tick = AddTime(tick, FromMilliseconds(kPollingMs));
+       if (CompareTime(tick, deadline) > 0)
+         tick = deadline;
+@@ -757,6 +1649,7 @@ static int SysFutexWait(struct Machine *m,  //
+         THR_LOGF("futex wait returned %s", DescribeHostErrno(rc));
        }
      }
++    }
      UNLOCK(&f->lock);
-@@ -1306,45 +2198,61 @@ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
+   } while (rc == ETIMEDOUT && CompareTime(tick, deadline) < 0);
+   LOCK(&g_bus->futexes.lock);
+@@ -1427,47 +2320,63 @@ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
  static int SysDup1(struct Machine *m, i32 fildes) {
    int lim;
    int oflags;
 -  int newfildes;
 +  int newfildes, realfd;
    struct Fd *fd;
-   if (fildes < 0) return ebadf();
-   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
+   if (fildes < 0)
+     return ebadf();
+   if (!(lim = GetFileDescriptorLimit(m->system)))
+     return emfile();
 -  if ((newfildes = VfsDup(fildes)) != -1) {
 +  LOCK(&m->system->fds.lock);
 +  realfd = GetRealFd(&m->system->fds, fildes);
@@ -1668,7 +1652,6 @@ index 34cc01c..3c57bf1 100644
      }
      LOCK(&m->system->fds.lock);
 -    unassert(fd = GetFd(&m->system->fds, fildes));
--    oflags = fd->oflags & ~O_CLOEXEC;
 +    // fildes can be a REAL, valid host fd (e.g. 0/1/2, always open on any
 +    // real Unix process) that blink's OWN Fd table never registered — under
 +    // __EMSCRIPTEN__ that's expected (see Exec()'s comment in blink.c), and
@@ -1679,7 +1662,7 @@ index 34cc01c..3c57bf1 100644
 +      int qflags = VfsFcntl(realfd, F_GETFL, 0);
 +      oflags = qflags >= 0 ? qflags : 0;
 +    } else {
-+      oflags = fd->oflags & ~O_CLOEXEC;
+     oflags = fd->oflags & ~O_CLOEXEC;
 +    }
 +    // dup() has no target-number constraint, so the fresh host descriptor
 +    // VfsDup() just allocated can serve as both the guest-visible AND real
@@ -1732,7 +1715,7 @@ index 34cc01c..3c57bf1 100644
    if (newfildes < 0) {
      LOGF("dup2() ebadf");
      return ebadf();
-@@ -1352,75 +2260,94 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
+@@ -1475,80 +2384,95 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
    if (fildes == newfildes) {
      // no-op system call, but still must validate
      LOCK(&m->system->fds.lock);
@@ -1746,36 +1729,31 @@ index 34cc01c..3c57bf1 100644
 -  } else if (newfildes >= GetFileDescriptorLimit(m->system)) {
 -    return ebadf();
 -  } else if ((rc = Dup2(m, fildes, newfildes)) != -1) {
--    LOCK(&m->system->fds.lock);
--    if ((fd = GetFd(&m->system->fds, newfildes))) {
--      dll_remove(&m->system->fds.list, &fd->elem);
--      FreeFd(fd);
--    }
--    unassert(fd = GetFd(&m->system->fds, fildes));
--    oflags = fd->oflags & ~O_CLOEXEC;
--    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
 +    return rc;
 +  }
 +  if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
-+  LOCK(&m->system->fds.lock);
+     LOCK(&m->system->fds.lock);
 +  if ((newrealfd = DupToRealfd(&m->system->fds, fildes)) == -1) {
-     UNLOCK(&m->system->fds.lock);
++    UNLOCK(&m->system->fds.lock);
 +    return -1;
-   }
--  return rc;
-+  if ((fd = GetFd(&m->system->fds, newfildes))) {
-+    dll_remove(&m->system->fds.list, &fd->elem);
-+    VfsClose(fd->realfd);
-+    FreeFd(fd);
 +  }
+     if ((fd = GetFd(&m->system->fds, newfildes))) {
+       dll_remove(&m->system->fds.list, &fd->elem);
++    VfsClose(fd->realfd);
+       FreeFd(fd);
+     }
+-    unassert(fd = GetFd(&m->system->fds, fildes));
 +  // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
 +  // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
 +  if (!(fd = GetFd(&m->system->fds, fildes))) {
 +    int qflags = VfsFcntl(GetRealFd(&m->system->fds, fildes), F_GETFL, 0);
 +    oflags = qflags >= 0 ? qflags : 0;
 +  } else {
-+    oflags = fd->oflags & ~O_CLOEXEC;
-+  }
+     oflags = fd->oflags & ~O_CLOEXEC;
+-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
+-    UNLOCK(&m->system->fds.lock);
+   }
+-  return rc;
 +  unassert(fd2 = ForkFd(&m->system->fds, fd, newfildes, oflags));
 +  fd2->realfd = newrealfd;
 +  UNLOCK(&m->system->fds.lock);
@@ -1786,12 +1764,14 @@ index 34cc01c..3c57bf1 100644
 -  int rc;
 -  int oflags;
 -  struct Fd *fd;
-+  int oflags, newrealfd;
-+  struct Fd *fd, *fd2;
-   if (newfildes < 0) return ebadf();
-   if (fildes == newfildes) return einval();
-   if (flags & ~O_CLOEXEC_LINUX) return einval();
-   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
+-  if (newfildes < 0)
+-    return ebadf();
+-  if (fildes == newfildes)
+-    return einval();
+-  if (flags & ~O_CLOEXEC_LINUX)
+-    return einval();
+-  if (newfildes >= GetFileDescriptorLimit(m->system))
+-    return ebadf();
 -#ifdef HAVE_DUP3
 -  if ((rc = Dup3(m, fildes, newfildes, XlatOpenFlags(flags))) != -1) {
 -#else
@@ -1800,42 +1780,40 @@ index 34cc01c..3c57bf1 100644
 -      unassert(!VfsFcntl(newfildes, F_SETFD, FD_CLOEXEC));
 -    }
 -#endif
--    LOCK(&m->system->fds.lock);
--    if ((fd = GetFd(&m->system->fds, newfildes))) {
--      dll_remove(&m->system->fds.list, &fd->elem);
--      FreeFd(fd);
--    }
--    unassert(fd = GetFd(&m->system->fds, fildes));
--    oflags = fd->oflags & ~O_CLOEXEC;
--    if (flags & O_CLOEXEC_LINUX) {
--      oflags |= O_CLOEXEC;
--    }
--    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
-+  LOCK(&m->system->fds.lock);
++  int oflags, newrealfd;
++  struct Fd *fd, *fd2;
++  if (newfildes < 0) return ebadf();
++  if (fildes == newfildes) return einval();
++  if (flags & ~O_CLOEXEC_LINUX) return einval();
++  if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
+     LOCK(&m->system->fds.lock);
 +  if ((newrealfd = DupToRealfd(&m->system->fds, fildes)) == -1) {
-     UNLOCK(&m->system->fds.lock);
++    UNLOCK(&m->system->fds.lock);
 +    return -1;
-   }
--  return rc;
-+  if ((fd = GetFd(&m->system->fds, newfildes))) {
-+    dll_remove(&m->system->fds.list, &fd->elem);
-+    VfsClose(fd->realfd);
-+    FreeFd(fd);
 +  }
+     if ((fd = GetFd(&m->system->fds, newfildes))) {
+       dll_remove(&m->system->fds.list, &fd->elem);
++    VfsClose(fd->realfd);
+       FreeFd(fd);
+     }
+-    unassert(fd = GetFd(&m->system->fds, fildes));
 +  // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
 +  // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
 +  if (!(fd = GetFd(&m->system->fds, fildes))) {
 +    int qflags = VfsFcntl(GetRealFd(&m->system->fds, fildes), F_GETFL, 0);
 +    oflags = qflags >= 0 ? qflags : 0;
 +  } else {
-+    oflags = fd->oflags & ~O_CLOEXEC;
+     oflags = fd->oflags & ~O_CLOEXEC;
 +  }
-+  if (flags & O_CLOEXEC_LINUX) {
-+    oflags |= O_CLOEXEC;
-+  }
+     if (flags & O_CLOEXEC_LINUX) {
+       oflags |= O_CLOEXEC;
+     }
+-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
 +  unassert(fd2 = ForkFd(&m->system->fds, fd, newfildes, oflags));
 +  fd2->realfd = newrealfd;
-+  UNLOCK(&m->system->fds.lock);
+     UNLOCK(&m->system->fds.lock);
+-  }
+-  return rc;
 +  return newfildes;
  }
  
@@ -1843,7 +1821,8 @@ index 34cc01c..3c57bf1 100644
    struct Fd *fd;
 -  int lim, oflags, newfildes;
 +  int lim, oflags, newfildes, realfd;
-   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
+   if (minfildes >= (lim = GetFileDescriptorLimit(m->system)))
+     return emfile();
 -  if ((newfildes = VfsFcntl(fildes, cmd, minfildes)) != -1) {
 +  LOCK(&m->system->fds.lock);
 +  realfd = GetRealFd(&m->system->fds, fildes);
@@ -1855,14 +1834,13 @@ index 34cc01c..3c57bf1 100644
      }
      LOCK(&m->system->fds.lock);
 -    unassert(fd = GetFd(&m->system->fds, fildes));
--    oflags = fd->oflags & ~O_CLOEXEC;
 +    // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
 +    // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
 +    if (!(fd = GetFd(&m->system->fds, fildes))) {
 +      int qflags = VfsFcntl(realfd, F_GETFL, 0);
 +      oflags = qflags >= 0 ? qflags : 0;
 +    } else {
-+      oflags = fd->oflags & ~O_CLOEXEC;
+     oflags = fd->oflags & ~O_CLOEXEC;
 +    }
      if (cmd == F_DUPFD_CLOEXEC) {
        oflags |= O_CLOEXEC;
@@ -1871,16 +1849,18 @@ index 34cc01c..3c57bf1 100644
      unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
      UNLOCK(&m->system->fds.lock);
    }
-@@ -2339,19 +3266,24 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
+@@ -2681,23 +3605,28 @@ extern "C"
  
  static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
    i64 rc;
 -  int oflags;
 +  int oflags, realfd;
    struct Fd *fd;
+   bool norestart;
    struct Iovs iv;
    ssize_t (*readv_impl)(int, const struct iovec *, int);
-   if (size > NUMERIC_MAX(size_t)) return eoverflow();
+   if (size > NUMERIC_MAX(size_t))
+     return eoverflow();
 +#ifdef __EMSCRIPTEN__
 +  EmSockBeforeRead(m, fildes);  // first read of a virtual socket → fetch
 +#endif
@@ -1889,20 +1869,22 @@ index 34cc01c..3c57bf1 100644
      unassert(fd->cb);
      unassert(readv_impl = fd->cb->readv);
      oflags = fd->oflags;
+     norestart = fd->norestart;
 +    realfd = fd->realfd;
    } else {
      readv_impl = 0;
      oflags = 0;
+     norestart = false;
 +    realfd = fildes;
    }
    UNLOCK(&m->system->fds.lock);
-   if (!fd) return -1;
-@@ -2359,7 +3291,27 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+   if (!fd)
+@@ -2707,7 +3636,27 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
    if (size) {
      InitIovs(&iv);
      if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
--      RESTARTABLE(rc = readv_impl(fildes, iv.p, iv.i));
-+      RESTARTABLE(rc = readv_impl(realfd, iv.p, iv.i));
+-      INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
++      INTERRUPTIBLE(!norestart, rc = readv_impl(realfd, iv.p, iv.i));
 +#ifdef __EMSCRIPTEN__
 +      // fd->cb->readv on a file-backed pipe read-end (fds.h's MvlPipeRef) is
 +      // an ordinary regular-file read: rc==0 means "at the current end of
@@ -1923,26 +1905,27 @@ index 34cc01c..3c57bf1 100644
 +        }
 +      }
 +#endif
-       if (rc != -1) SetWriteAddr(m, addr, rc);
+       if (rc != -1)
+         SetWriteAddr(m, addr, rc);
      }
-     FreeIovs(&iv);
-@@ -2371,7 +3323,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+@@ -2720,7 +3669,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
  
  static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
    i64 rc;
 -  int oflags;
 +  int oflags, realfd;
    struct Fd *fd;
+   bool norestart;
    struct Iovs iv;
-   ssize_t (*writev_impl)(int, const struct iovec *, int);
-@@ -2381,17 +3333,26 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
-     unassert(fd->cb);
+@@ -2733,12 +3682,21 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
      unassert(writev_impl = fd->cb->writev);
      oflags = fd->oflags;
+     norestart = fd->norestart;
 +    realfd = fd->realfd;
    } else {
      writev_impl = 0;
      oflags = 0;
+     norestart = false;
 +    realfd = fildes;
    }
    UNLOCK(&m->system->fds.lock);
@@ -1953,43 +1936,46 @@ index 34cc01c..3c57bf1 100644
 +            fd && fd->path ? fd->path : "?");
 +  }
 +#endif
-   if (!fd) return -1;
-   if ((oflags & O_ACCMODE) == O_RDONLY) return ebadf();
+   if (!fd)
+     return -1;
+   if ((oflags & O_ACCMODE) == O_RDONLY)
+@@ -2746,7 +3704,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
    if (size) {
      InitIovs(&iv);
      if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
--      RESTARTABLE(rc = writev_impl(fildes, iv.p, iv.i));
-+      RESTARTABLE(rc = writev_impl(realfd, iv.p, iv.i));
-       if (rc != -1) SetReadAddr(m, addr, rc);
-     }
-     FreeIovs(&iv);
-@@ -2464,7 +3425,7 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
+-      INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
++      INTERRUPTIBLE(!norestart, rc = writev_impl(realfd, iv.p, iv.i));
+       if (rc != -1)
+         SetReadAddr(m, addr, rc);
+ #ifndef __linux
+@@ -2852,7 +3810,7 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
  static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                        i64 offset, i32 flags) {
    i64 rc;
 -  int oflags;
 +  int oflags, realfd;
    struct Fd *fd;
+   bool norestart;
    struct Iovs iv;
-   ssize_t (*readv_impl)(int, const struct iovec *, int);
-@@ -2478,9 +3439,11 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
-     unassert(fd->cb);
+@@ -2869,10 +3827,12 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
      unassert(readv_impl = fd->cb->readv);
      oflags = fd->oflags;
+     norestart = fd->norestart;
 +    realfd = fd->realfd;
    } else {
      readv_impl = 0;
      oflags = 0;
+     norestart = false;
 +    realfd = fildes;
    }
    UNLOCK(&m->system->fds.lock);
-   if (!fd) return -1;
-@@ -2490,13 +3453,13 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+   if (!fd)
+@@ -2884,13 +3844,13 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
      if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
        if (iv.i) {
          if (offset == -1) {
--          RESTARTABLE(rc = readv_impl(fildes, iv.p, iv.i));
-+          RESTARTABLE(rc = readv_impl(realfd, iv.p, iv.i));
+-          INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
++          INTERRUPTIBLE(!norestart, rc = readv_impl(realfd, iv.p, iv.i));
          } else if (offset < 0) {
            return einval();
          } else if (offset > NUMERIC_MAX(off_t)) {
@@ -2000,33 +1986,34 @@ index 34cc01c..3c57bf1 100644
          }
        } else {
          rc = 0;
-@@ -2512,7 +3475,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+@@ -2906,7 +3866,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
  static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                         i64 offset, i32 flags) {
    i64 rc;
 -  int oflags;
 +  int oflags, realfd;
    struct Fd *fd;
+   bool norestart;
    struct Iovs iv;
-   ssize_t (*writev_impl)(int, const struct iovec *, int);
-@@ -2526,9 +3489,11 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
-     unassert(fd->cb);
+@@ -2923,10 +3883,12 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
      unassert(writev_impl = fd->cb->writev);
      oflags = fd->oflags;
+     norestart = fd->norestart;
 +    realfd = fd->realfd;
    } else {
      writev_impl = 0;
      oflags = 0;
+     norestart = false;
 +    realfd = fildes;
    }
    UNLOCK(&m->system->fds.lock);
-   if (!fd) return -1;
-@@ -2538,14 +3503,14 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+   if (!fd)
+@@ -2938,14 +3900,14 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
      if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
        if (iv.i) {
          if (offset == -1) {
--          RESTARTABLE(rc = writev_impl(fildes, iv.p, iv.i));
-+          RESTARTABLE(rc = writev_impl(realfd, iv.p, iv.i));
+-          INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
++          INTERRUPTIBLE(!norestart, rc = writev_impl(realfd, iv.p, iv.i));
            rc = HandleSigpipe(m, rc, 0);
          } else if (offset < 0) {
            return einval();
@@ -2038,7 +2025,7 @@ index 34cc01c..3c57bf1 100644
          }
        } else {
          rc = 0;
-@@ -2559,6 +3524,9 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+@@ -2959,6 +3921,9 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
  }
  
  static i64 SysReadv(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen) {
@@ -2048,13 +2035,16 @@ index 34cc01c..3c57bf1 100644
    return SysPreadv2(m, fildes, iovaddr, iovlen, -1, 0);
  }
  
-@@ -2652,9 +3620,16 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
-   struct dirent *ent;
+@@ -3089,12 +4054,18 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
    struct dirent_linux rec;
-   if (size < sizeof(rec) - sizeof(rec.name)) return einval();
--  if ((fd->oflags & O_DIRECTORY) != O_DIRECTORY) return enotdir();
-   if (!IsValidMemory(m, addr, size, PROT_WRITE)) return -1;
-   if (VfsFstat(fildes, &st) || !st.st_nlink) return enoent();
+   if (size < sizeof(rec) - sizeof(rec.name))
+     return einval();
+-  if ((fd->oflags & O_DIRECTORY) != O_DIRECTORY)
+-    return enotdir();
+   if (!IsValidMemory(m, addr, size, PROT_WRITE))
+     return -1;
+   if (VfsFstat(fildes, &st) || !st.st_nlink)
+     return enoent();
 +  // Real getdents()/getdents64() only requires the fd to actually refer to a
 +  // directory (checked here via fstat), NOT that O_DIRECTORY was passed to
 +  // the original open() — many callers (e.g. toybox's ls) open a directory
@@ -2066,16 +2056,16 @@ index 34cc01c..3c57bf1 100644
    if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
      return -1;
    }
-@@ -2743,7 +3718,7 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
-   if (offset < -NUMERIC_MAX(off_t) - 1) return eoverflow();
-   if (!(fd = GetAndLockFd(m, fildes))) return -1;
+@@ -3198,7 +4169,7 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
+   if (!(fd = GetAndLockFd(m, fildes)))
+     return -1;
    if (!fd->dirstream) {
 -    rc = VfsSeek(fd->fildes, offset, XlatWhence(whence));
 +    rc = VfsSeek(fd->realfd, offset, XlatWhence(whence));
    } else if (whence == SEEK_SET_LINUX) {
      if (!offset) {
        VfsRewinddir(fd->dirstream);
-@@ -2806,10 +3781,13 @@ static int SysFaccessat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
+@@ -3264,10 +4235,13 @@ static int SysFaccessat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
  }
  
  static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
@@ -2089,18 +2079,18 @@ index 34cc01c..3c57bf1 100644
 +  UNLOCK(&m->system->fds.lock);
 +  if ((rc = VfsFstat(realfd, &st)) != -1) {
      XlatStatToLinux(&gst, &st);
-     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1) rc = -1;
-   }
-@@ -3253,7 +4231,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
+     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1)
+       rc = -1;
+@@ -3799,7 +4773,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
      rc = UnXlatOpenFlags(fd->oflags);
    } else if (cmd == F_SETFD_LINUX) {
      if (!(arg & ~FD_CLOEXEC_LINUX)) {
 -      if (VfsFcntl(fd->fildes, F_SETFD, arg ? FD_CLOEXEC : 0) != -1) {
 +      if (VfsFcntl(fd->realfd, F_SETFD, arg ? FD_CLOEXEC : 0) != -1) {
          fd->oflags &= ~O_CLOEXEC;
-         if (arg) fd->oflags |= O_CLOEXEC;
-         rc = 0;
-@@ -3266,7 +4244,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
+         if (arg)
+           fd->oflags |= O_CLOEXEC;
+@@ -3813,7 +4787,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
    } else if (cmd == F_SETFL_LINUX) {
      fl = XlatOpenFlags(arg & (O_APPEND_LINUX | O_ASYNC_LINUX | O_DIRECT_LINUX |
                                O_NOATIME_LINUX | O_NDELAY_LINUX));
@@ -2109,7 +2099,7 @@ index 34cc01c..3c57bf1 100644
        fd->oflags &= ~SETFL_FLAGS;
        fd->oflags |= fl;
        rc = 0;
-@@ -3526,6 +4504,7 @@ static void ResetSignalDispositions(struct System *s) {
+@@ -4110,6 +5084,7 @@ static void ResetSignalDispositions(struct System *s) {
    UNLOCK(&s->sig_lock);
  }
  
@@ -2117,7 +2107,7 @@ index 34cc01c..3c57bf1 100644
  static void ExecveBlink(struct Machine *m, char *prog, char **argv,
                          char **envp) {
    char *execfn;
-@@ -3627,6 +4606,156 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
+@@ -4215,6 +5190,156 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
    }
    return rc;
  }
@@ -2274,9 +2264,9 @@ index 34cc01c..3c57bf1 100644
  
  static int SysGetrusage(struct Machine *m, i32 resource, i64 rusageaddr) {
    int rc;
-@@ -3922,6 +5051,18 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
-   for (;;) {
-     if (CompareTime(now, deadline) >= 0) return 0;
+@@ -4661,6 +5786,18 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
+     if (CompareTime(now, deadline) >= 0)
+       return 0;
      ts = SubtractTime(deadline, now);
 +#ifdef __EMSCRIPTEN__
 +    if (g_mvl_sched_active) {
@@ -2290,10 +2280,10 @@ index 34cc01c..3c57bf1 100644
 +      MvlSchedYieldOnce();
 +    } else
 +#endif
-     if (nanosleep(&ts, 0)) {
+     if (HostNanosleep(&ts, 0)) {
        unassert(errno == EINTR);
        // this may run a guest signal handler before returning
-@@ -4676,6 +5817,18 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+@@ -5436,6 +6573,18 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
      if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
        rc = 0;
        CopyFromUserRead(m, gfds, fdsaddr, gfdssize);
@@ -2312,7 +2302,7 @@ index 34cc01c..3c57bf1 100644
        for (;;) {
          for (i = 0; i < nfds; ++i) {
          TryAgain:
-@@ -4736,6 +5889,26 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+@@ -5522,6 +6671,26 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
          if (CompareTime(remain, wait) < 0) {
            wait = remain;
          }
@@ -2339,7 +2329,7 @@ index 34cc01c..3c57bf1 100644
          nanosleep(&wait, 0);
        }
        if (rc != -1) {
-@@ -5620,6 +6793,20 @@ void OpSyscall(P) {
+@@ -6455,6 +7624,20 @@ void OpSyscall(P) {
      SYSCALL(5, 0x036, "setsockopt", SysSetsockopt, STRACE_5);
      SYSCALL(5, 0x037, "getsockopt", SysGetsockopt, STRACE_5);
  #endif /* DISABLE_SOCKETS */
@@ -2360,7 +2350,7 @@ index 34cc01c..3c57bf1 100644
  #ifdef HAVE_FORK
      SYSCALL(0, 0x039, "fork", SysFork, STRACE_FORK);
  #ifndef DISABLE_NONPOSIX
-@@ -5720,6 +6907,9 @@ void OpSyscall(P) {
+@@ -6561,6 +7744,9 @@ void OpSyscall(P) {
      default:
      DefaultCase:
        LOGF("missing syscall 0x%03" PRIx64, ax);
@@ -2371,10 +2361,10 @@ index 34cc01c..3c57bf1 100644
        break;
    }
 diff --git a/blink/syscall.h b/blink/syscall.h
-index 87a351c..6f16d88 100644
+index ee1bb93..dbe72ad 100644
 --- a/blink/syscall.h
 +++ b/blink/syscall.h
-@@ -58,8 +58,14 @@ extern char *g_blink_path;
+@@ -57,8 +57,14 @@ extern char *g_blink_path;
  void OpSyscall(P);
  
  void SysCloseExec(struct System *);
@@ -2388,12 +2378,12 @@ index 87a351c..6f16d88 100644
 +#endif
  int SysDup(struct Machine *, i32, i32, i32, i32);
  int SysOpenat(struct Machine *, i32, i64, i32, i32);
- int SysPipe2(struct Machine *, i64, i32);
+ bool IsTmpfilePath(struct Machine *, const char *, int *);
 diff --git a/blink/throw.c b/blink/throw.c
-index a2f8a88..628dd35 100644
+index 2346055..505e039 100644
 --- a/blink/throw.c
 +++ b/blink/throw.c
-@@ -126,9 +126,17 @@ void ThrowProtectionFault(struct Machine *m) {
+@@ -148,9 +148,17 @@ void ThrowProtectionFault(struct Machine *m) {
    HaltMachine(m, kMachineProtectionFault);
  }
  

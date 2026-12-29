@@ -9,7 +9,7 @@ communities below.
   in-VM `/bin/sh` (BSD-3-Clause). Compiled to a static x86-64 musl binary.
 - **[toybox](https://landley.net/toybox/)** — the in-VM coreutils
   (`ls`, `cat`, `sed`, `grep`, etc.), 0BSD licensed.
-- **[blink](https://github.com/jart/blink)** by Justine Tunney — the x86-64
+- **[blink](https://github.com/jart/blink)** by Justin Alexander Roberts Tunney — the x86-64
   userspace emulator, compiled to WebAssembly (ISC). See `blink/`.
 - **[Emscripten](https://emscripten.org/)** — the WebAssembly toolchain.
 - **[xterm.js](https://xtermjs.org/)** — terminal UI, shipped in `dist/` and used

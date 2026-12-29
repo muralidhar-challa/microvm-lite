@@ -1,0 +1,46 @@
+diff --git a/blink/syscall.c b/blink/syscall.c
+index 974eeec..d295d1f 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -4168,6 +4168,16 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
+     return eoverflow();
+   if (!(fd = GetAndLockFd(m, fildes)))
+     return -1;
++#ifdef __EMSCRIPTEN__
++  // Pipes are backed by temp files here (SysPipe2), and a file can seek. A
++  // real pipe cannot: programs like tail probe with lseek() to tell the two
++  // apart, and take a pipe that is still empty for an empty file.
++  if (fd->pipe_ref) {
++    UnlockFd(fd);
++    errno = ESPIPE;
++    return -1;
++  }
++#endif
+   if (!fd->dirstream) {
+     rc = VfsSeek(fd->realfd, offset, XlatWhence(whence));
+   } else if (whence == SEEK_SET_LINUX) {
+@@ -4238,10 +4248,24 @@ static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
+   int rc, realfd;
+   struct stat st;
+   struct stat_linux gst;
++#ifdef __EMSCRIPTEN__
++  struct Fd *f;
++  bool is_pipe;
++#endif
+   LOCK(&m->system->fds.lock);
++#ifdef __EMSCRIPTEN__
++  is_pipe = (f = GetFd(&m->system->fds, fd)) && f->pipe_ref;
++#endif
+   realfd = GetRealFd(&m->system->fds, fd);
+   UNLOCK(&m->system->fds.lock);
+   if ((rc = VfsFstat(realfd, &st)) != -1) {
++#ifdef __EMSCRIPTEN__
++    // A pipe is a temp file here (SysPipe2). Report what it stands in for.
++    if (is_pipe) {
++      st.st_mode = S_IFIFO | 0600;
++      st.st_size = 0;
++    }
++#endif
+     XlatStatToLinux(&gst, &st);
+     if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1)
+       rc = -1;
