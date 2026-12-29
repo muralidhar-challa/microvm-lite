@@ -50,6 +50,9 @@ fi
 # speed.patch: a main loop that remembers decoded instructions for the whole
 # program (it was 512 bytes' worth), and keeps system calls out of the hot part.
 #
+# process-state.patch: each process has its own directory and umask, which used to
+# be shared by all of them, and can open /dev/fd/N.
+#
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"

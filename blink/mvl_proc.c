@@ -401,6 +401,39 @@ int MvlProcTkill(struct Machine *m, int tid, int sig) {
   return 0;
 }
 
+// ---- directory and umask --------------------------------------------------
+
+static char *g_startcwd;  // of the command
+static char *g_cwd;       // what the host is set to right now
+static int g_umask = -1;
+
+void MvlProcEnter(struct System *s) {
+  const char *want = s->em_cwd ? s->em_cwd : g_startcwd;
+  if (want && (!g_cwd || strcmp(want, g_cwd))) {
+    // It may be gone by now. On linux you'd still be in there, and find
+    // nothing; here you stay where the last process was.
+    if (!chdir(want)) {
+      free(g_cwd);
+      g_cwd = strdup(want);
+    }
+  }
+  if (s->em_umask != g_umask) umask(g_umask = s->em_umask);
+}
+
+void MvlProcInherit(struct System *child, struct System *parent) {
+  free(child->em_cwd);
+  child->em_cwd = parent->em_cwd ? strdup(parent->em_cwd) : 0;
+  child->em_umask = parent->em_umask;
+}
+
+int MvlProcMoved(struct Machine *m) {
+  free(g_cwd);
+  g_cwd = getcwd(0, 0);
+  free(m->system->em_cwd);
+  m->system->em_cwd = g_cwd ? strdup(g_cwd) : 0;
+  return 0;
+}
+
 // ---- time -----------------------------------------------------------------
 
 static bool MvlIsZeroTime(struct timespec ts) {
@@ -503,5 +536,10 @@ void MvlProcDiscard(struct Machine *m, struct Machine *running,
 }
 
 void MvlProcReset(void) {
+  free(g_startcwd);
+  free(g_cwd);
+  g_startcwd = getcwd(0, 0);
+  g_cwd = g_startcwd ? strdup(g_startcwd) : 0;
+  umask(g_umask = 022);
   g_zombies.n = 0;
 }

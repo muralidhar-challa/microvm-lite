@@ -1,0 +1,227 @@
+diff --git a/blink/machine.h b/blink/machine.h
+index 9054f22..fa8e101 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -335,6 +335,8 @@ struct System {
+   int em_exitrc;              //
+   struct timespec em_alarm;   // when setitimer(ITIMER_REAL) is due, or 0
+   struct timespec em_alarm_interval;
++  char *em_cwd;               // or 0 for where the command started
++  int em_umask;
+ #endif
+ #ifdef HAVE_THREADS
+   pthread_cond_t_ machines_cond;
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index 19f3390..00674a9 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -288,6 +288,9 @@ struct System *NewSystem(struct XedMachineMode mode) {
+   Write64(s->rlim[RLIMIT_RTPRIO_LINUX].cur, 0);
+   Write64(s->rlim[RLIMIT_RTPRIO_LINUX].max, 0);
+   s->pid = getpid();
++#ifdef __EMSCRIPTEN__
++  s->em_umask = 022;
++#endif
+   return s;
+ }
+ 
+@@ -399,6 +402,9 @@ void FreeSystem(struct System *s) {
+   // TODO(jart): Figure out why sig_lock sometimes fails to destroy
+   (void)pthread_mutex_destroy(&s->sig_lock);
+   free(s->elf.interpreter);
++#ifdef __EMSCRIPTEN__
++  free(s->em_cwd);
++#endif
+   DestroyFds(&s->fds);
+   free(s->elf.execfn);
+   free(s->elf.prog);
+diff --git a/blink/open.c b/blink/open.c
+index a2e4a4f..417b017 100644
+--- a/blink/open.c
++++ b/blink/open.c
+@@ -295,6 +295,21 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
+       return emfile();
+     if (!(path = LoadStr(m, pathaddr)))
+       return -1;
++#ifdef __EMSCRIPTEN__
++    // /dev/fd/N and friends name what this process has open, which the host
++    // doesn't know. A file gets a new description, i.e. its own offset.
++    if ((fildes = EmParseFdPath(path)) != -1) {
++      if (!(fd = GetFd(&m->system->fds, fildes))) return enoent();
++      if (fd->pipe_ref || !fd->path || fd->path[0] != '/' ||
++          EmParseFdPath(fd->path) != -1) {
++        fildes = EmDup(m, fildes);
++        if (fildes != -1 && (oflags & O_CLOEXEC_LINUX))
++          GetFd(&m->system->fds, fildes)->oflags |= O_CLOEXEC;
++        return fildes;
++      }
++      path = fd->path;
++    }
++#endif
+     RESTARTABLE(fildes =
+                     VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
+   }
+diff --git a/blink/syscall.c b/blink/syscall.c
+index acda4fd..9915025 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -622,7 +622,6 @@ void em_reset_children(void);
+ void em_reset_children(void) {
+   MvlSchedReset();
+   MvlProcReset();
+-  umask(022);
+ }
+ 
+ // Asks the running command to end. The host may call this at any time.
+@@ -816,6 +815,7 @@ void EmDbgf(const char *fmt, ...);
+ void EmForkChildEntry(struct Machine *m) {
+   int rc;
+   g_machine = m;
++  MvlProcEnter(m->system);
+   if (!(rc = sigsetjmp(m->onhalt, 1))) {
+     m->canhalt = true;
+     // Runs until HaltMachine(m, kMachineExitTrap) — either from
+@@ -903,6 +903,7 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+   s2->exec = m->system->exec;
+   memcpy(s2->rlim, m->system->rlim, sizeof(s2->rlim));
+   memcpy(s2->hands, m->system->hands, sizeof(s2->hands));
++  MvlProcInherit(s2, m->system);
+   s2->automap = m->system->automap;
+   s2->brk = m->system->brk;
+   // NewSystem does NOT create the page-table root — only LoadProgram
+@@ -989,7 +990,8 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+ }
+ 
+ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+-  int pid;
++  int pid, mask;
++  char *cwd;
+   bool waited = false;
+   struct Machine *m2;
+   struct sigaction_linux hands[64];
+@@ -1052,6 +1054,8 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   // of them before it execs. They live on the System it still shares with us,
+   // so ours are put back once it has moved on.
+   memcpy(hands, m->system->hands, sizeof(hands));
++  cwd = m->system->em_cwd ? strdup(m->system->em_cwd) : 0;
++  mask = m->system->em_umask;
+   if (MvlSchedSpawnBorrower(m2, EmDupFdsForChild(m)) != 0) {
+ #ifdef MVL_NATIVE_DEBUG
+     fprintf(g_mvldbg, "[Fork] MvlSchedSpawnWithEntry FAILED\n");
+@@ -1071,6 +1075,11 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+     MvlSchedWait(&waited, GetMaxTime(), false);
+   }
+   memcpy(m->system->hands, hands, sizeof(hands));
++  // The same goes for its directory and umask.
++  free(m->system->em_cwd);
++  m->system->em_cwd = cwd;
++  m->system->em_umask = mask;
++  MvlProcEnter(m->system);
+   return pid;  // OpSyscall writes this to m->ax for the resumed parent
+ }
+ 
+@@ -2302,6 +2311,34 @@ static int XlatMsyncFlags(int flags) {
+   return sysflags;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++int EmParseFdPath(const char *path) {
++  int fildes;
++  if (!strcmp(path, "/dev/stdin")) return 0;
++  if (!strcmp(path, "/dev/stdout")) return 1;
++  if (!strcmp(path, "/dev/stderr")) return 2;
++  if (!strncmp(path, "/dev/fd/", 8)) {
++    path += 8;
++  } else if (!strncmp(path, "/proc/self/fd/", 14)) {
++    path += 14;
++  } else {
++    return -1;
++  }
++  if (!*path || strlen(path) > 9) return -1;
++  for (fildes = 0; *path; ++path) {
++    if (!('0' <= *path && *path <= '9')) return -1;
++    fildes = fildes * 10 + (*path - '0');
++  }
++  return fildes;
++}
++
++static int SysDup1(struct Machine *, i32);
++
++int EmDup(struct Machine *m, int fildes) {
++  return SysDup1(m, fildes);
++}
++#endif
++
+ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
+   if (size > NUMERIC_MAX(size_t))
+     return eoverflow();
+@@ -4368,7 +4405,13 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
+   // Linux guests expect stat("/dev/fd/N") to agree with fstat(N). Some
+   // platforms report the devfs entry instead, e.g. MacOS puts different
+   // values in st_dev and st_mode.
+-  if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX) && (rc = ParseDevFd(path)) != -1) {
++  if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX) && (rc =
++#ifdef __EMSCRIPTEN__
++                                                 EmParseFdPath(path)
++#else
++                                                 ParseDevFd(path)
++#endif
++                                                 ) != -1) {
+     if ((rc = SysFstat(m, rc, staddr)) == -1 && errno == EBADF)
+       errno = ENOENT;
+     return rc;
+@@ -4578,10 +4621,20 @@ static int SysFdatasync(struct Machine *m, i32 fildes) {
+ }
+ 
+ static int SysChdir(struct Machine *m, i64 path) {
++#ifdef __EMSCRIPTEN__
++  const char *p;
++  if (!(p = LoadStr(m, path))) return -1;
++  return VfsChdir(p) ? -1 : MvlProcMoved(m);
++#endif
+   return VfsChdir(LoadStr(m, path));
+ }
+ 
+ static int SysFchdir(struct Machine *m, i32 fildes) {
++#ifdef __EMSCRIPTEN__
++  struct Fd *fd;
++  if (!(fd = GetFd(&m->system->fds, fildes))) return -1;
++  return VfsFchdir(fd->realfd) ? -1 : MvlProcMoved(m);
++#endif
+   return VfsFchdir(fildes);
+ }
+ 
+@@ -5314,6 +5367,7 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+       }
+     }
+     m2->system->pid = m2->tid = m->tid;
++    MvlProcInherit(m2->system, m->system);
+     m2->em_ppid = m->em_ppid;
+     m2->em_pgid = m->em_pgid;
+     m2->sigmask = m->sigmask;
+@@ -7271,6 +7325,12 @@ static int SysSchedYield(struct Machine *m) {
+ }
+ 
+ static int SysUmask(struct Machine *m, int mask) {
++#ifdef __EMSCRIPTEN__
++  int old = m->system->em_umask;
++  m->system->em_umask = mask & 0777;
++  MvlProcEnter(m->system);
++  return old;
++#endif
+   return umask(mask);
+ }
+ 
+diff --git a/blink/syscall.h b/blink/syscall.h
+index 55e531a..bed6ee2 100644
+--- a/blink/syscall.h
++++ b/blink/syscall.h
+@@ -60,6 +60,8 @@ void SysCloseExec(struct System *);
+ #ifdef __EMSCRIPTEN__
+ void EmCloseAllFds(struct System *);
+ void EmCloseFd(struct Fd *);
++int EmParseFdPath(const char *);
++int EmDup(struct Machine *, int);
+ #endif
+ int SysClose(struct Machine *, i32);
+ int SysCloseRange(struct Machine *, u32, u32, u32);

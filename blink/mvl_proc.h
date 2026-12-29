@@ -69,6 +69,12 @@ int MvlProcKill(struct Machine *m, int pid, int sig);
 int MvlProcTkill(struct Machine *m, int tid, int sig);
 void MvlProcSignal(struct Machine *m, int sig);
 
+// ---- directory and umask --------------------------------------------------
+// The host has one of each, so they're put in place when a process runs.
+void MvlProcEnter(struct System *s);
+void MvlProcInherit(struct System *child, struct System *parent);
+int MvlProcMoved(struct Machine *m);  // after a chdir(). Returns 0
+
 // ---- time -----------------------------------------------------------------
 int MvlProcSetAlarm(struct Machine *m, const struct itimerval *neu,
                     struct itimerval *old);

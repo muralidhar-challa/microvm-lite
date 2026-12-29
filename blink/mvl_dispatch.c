@@ -252,6 +252,7 @@ static void MvlSchedSwapToNext(void) {
   SchedSwap(&me->ctx, &next->ctx);
   g_machine = saved;
   g_mvl_current = me;
+  MvlProcEnter(saved->system);
   MvlSchedReapDead();
 }
 

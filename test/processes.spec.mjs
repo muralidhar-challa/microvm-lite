@@ -48,6 +48,11 @@ const CASES = [
   ["timeout ends a program that only computes", "timeout 1 sh -c 'while :; do :; done'; echo $?", "124"],
   ["timeout passes the status on", "timeout 5 sh -c 'exit 7'; echo $?", "7"],
   ["timeout -s KILL", "timeout -s KILL 1 sleep 9; echo $?", "137"],
+  // what belongs to one program only
+  ["cd in a subshell", "mkdir -p /tmp/w/a; cd /tmp/w; (cd a; /bin/pwd); /bin/pwd", "/tmp/w/a\n/tmp/w"],
+  ["cd in a job", "cd /tmp; (cd /; sleep 0.2) & sleep 0.1; /bin/pwd; wait", "/tmp"],
+  ["umask in a subshell", "umask 077; (umask 0); touch /tmp/u; stat -c %a /tmp/u", "600"],
+  ["/dev/fd", "echo hi > /tmp/fd; cat /dev/fd/3 3< /tmp/fd; echo there | cat /dev/stdin", "hi\nthere"],
   // what a mistake looks like
   ["a syntax error is reported", "if true; then echo x", '/bin/sh: 1: Syntax error: end of file unexpected (expecting "fi")'],
   ["/dev/zero", "head -c 3 /dev/zero | od -An -tx1", " 00 00 00"],
