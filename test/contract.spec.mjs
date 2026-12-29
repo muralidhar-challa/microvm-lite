@@ -181,27 +181,22 @@ try {
   const afterReset = await page.evaluate(() => window.vm.readFile("/workspace/persist.txt").catch(() => "<missing>"));
   check("resetToFresh wipes persisted files", afterReset === "<missing>", JSON.stringify(afterReset));
 
-  // ── hang watchdog: an exec that blows its deadline restarts the worker ─────
-  // Runs LAST on purpose. blink executes a command to completion in one
-  // uninterruptible Asyncify call, so an exec past its deadline leaves the
-  // worker wedged forever — before the watchdog the only exit was a page
-  // reload; now it self-heals like a crash. But recovering means terminating
-  // the worker mid-command, and the IDB snapshot can only be flushed while the
-  // worker is IDLE (fs_dirty is gated on !_execBusy) — a hang never goes idle,
-  // so everything written since the last snapshot dies with it. That makes
-  // this check destructive to guest state: placed earlier, it silently wiped
-  // the /tmp session state the reboot checks above depend on.
-  //
-  // An unbounded CPU spin is the deterministic stand-in for the real fd-leak
-  // hang (bug #2): it can never complete, so it wedges the worker exactly the
-  // way a stuck poll() does, with none of that bug's timing sensitivity.
-  // (`sleep` does NOT work here — it goes through the scheduler's cooperative
-  // nanosleep and returns far faster than wall-clock, never tripping the
-  // deadline.) Short deadline so the suite doesn't pay the 120s+15s default.
-  const hung = await page.evaluate(() => window.vm.run("while :; do :; done", 3000)
-    .then(() => "RESOLVED-UNEXPECTEDLY").catch((e) => String(e.message)));
-  check("hang: exec past deadline rejects with a timeout error",
-    hung.includes("timed out"), hung);
+  // ── time limit, and the watchdog behind it ────────────────────────────────
+  // A command past its limit is stopped inside the guest (more of that in
+  // processes.spec.mjs). Only a worker that doesn't react is restarted. Nothing
+  // here can make it stuck for real, so stop() gets less time than the guest
+  // takes to look up. Runs LAST on purpose: a restart drops whatever was
+  // written since the last snapshot.
+  const limited = await page.evaluate(() => window.vm.run("while :; do :; done", 1000)
+    .then((r) => r.output).catch((e) => String(e.message)));
+  check("time limit: exec past its limit is stopped",
+    limited === "[stopped: it ran longer than 1s]", limited);
+  const hung = await page.evaluate(() => {
+    const run = window.vm.run("while :; do :; done", 60000).then(() => "RESOLVED-UNEXPECTEDLY").catch((e) => String(e.message));
+    return new Promise((r) => setTimeout(r, 300)).then(() => window.vm.stop(1).catch(() => {})).then(() => run);
+  });
+  check("hang: the caller is told that the VM restarts",
+    hung.includes("restarting"), hung);
   // Restart is async (terminate → new Worker → boot → stage bundles) — wait
   // for readiness rather than racing it.
   await page.waitForFunction(() => window.vm && window.vm.isReady === true, { timeout: 45000 });

@@ -84,7 +84,13 @@ the same pid regardless of how many independent `System`s exist.
 - Full regression: `realfork-test.mjs` (0/60 fail), `contract.spec.mjs`
   (17/17), `guest-userland.mjs` (10/10) all green after the fix.
 
-## A second, separate finding — not fixed, likely not on the real path
+## A second, separate finding — fixed since
+
+> **Fixed (December 2026).** `wait` ignored WNOHANG and matched anyone's
+> children, and nothing sent SIGCHLD, which dash's `wait` sleeps on. Every wait
+> also gave up after a fixed number of tries. Processes now have their own
+> children and really wait (`blink/mvl_proc.c`, `test/processes.spec.mjs`). The
+> text below is kept for the reasoning.
 
 While isolating the above, found that **two jobs backgrounded with `&`
 under ONE dash process, then waited on with a single `wait` builtin,

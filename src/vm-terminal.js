@@ -140,6 +140,7 @@ export async function attachTerminal(container, opts = {}) {
   }
 
   const dataHandler = terminal.onData((data) => {
+    if (running && data === "\x03" && vm.stop) vm.stop().catch(() => {});   // Ctrl-C
     if (running || disposed) return;
     const isPaste = data.length > 1 && ![...data].every((c) => c.charCodeAt(0) < 32);
     if (isPaste) {
@@ -159,8 +160,8 @@ export async function attachTerminal(container, opts = {}) {
         runLine(line).finally(() => { running = false; });
       } else if (c === 127) { // Backspace
         if (lineBuffer.length > 0) { lineBuffer = lineBuffer.slice(0, -1); terminal.write("\b \b"); }
-      } else if (c === 3) { // Ctrl-C — blink has no preemption point (run-to-completion),
-        lineBuffer = "";      // so this only clears the pending line, not a running command.
+      } else if (c === 3) { // Ctrl-C
+        lineBuffer = "";
         terminal.write("^C");
         showPrompt();
       } else if (c >= 32) {

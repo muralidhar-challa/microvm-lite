@@ -1,0 +1,87 @@
+#ifndef MVL_PROC_H_
+#define MVL_PROC_H_
+// What a kernel does between processes, for guests that all live in one host
+// process: pipes, exit statuses, signals, process groups and alarms. The
+// scheduler in mvl_dispatch.c decides who runs; this decides what they see.
+// __EMSCRIPTEN__-only, like the scheduler.
+#include <poll.h>
+#include <stdbool.h>
+#include <sys/time.h>
+#include <time.h>
+
+#include "blink/fds.h"
+#include "blink/linux.h"
+#include "blink/machine.h"
+
+// ---- pipes ----------------------------------------------------------------
+// A pipe is an unlinked temp file with two file descriptions, one to append
+// and one to read. This is what the two ends share.
+struct MvlPipeRef {
+  int readers;  // open read ends, in all processes. 0 = writing is pointless
+  int writers;  // open write ends, in all processes. 0 = no more data
+  int rfd;      // our own duplicates, which share the ends' file offsets
+  int wfd;
+  bool rnonblock;
+  bool wnonblock;
+};
+
+struct MvlPipeRef *MvlPipeNew(int rfd, int wfd);
+void MvlPipeHold(struct Fd *fd);  // fd is one more reference to its end
+void MvlPipeDrop(struct Fd *fd);  // fd is about to go away
+void MvlPipeSetNonblock(struct Fd *fd, bool nonblock);
+
+// Waits until `fildes`, one end of a pipe, can make progress. Returns 1 if it
+// can, 0 for end of file, or -1 w/ errno (EPIPE, EAGAIN, EINTR).
+int MvlPipeWait(struct Machine *m, int fildes);
+
+// Call after reading. Gives back the memory of data that was read already.
+void MvlPipeTrim(struct MvlPipeRef *ref);
+
+// poll() for one descriptor, pipe or not. Never blocks. Returns 0 or 1.
+int MvlPollFd(struct Fd *fd, struct pollfd *pfd);
+
+// ---- memory ---------------------------------------------------------------
+// A forked process shares the pages neither side can write to. These count the
+// users of such a page beyond the first.
+void MvlPageHold(u64 page);
+bool MvlPageDrop(u64 page);  // true if someone else still uses it
+
+// ---- processes ------------------------------------------------------------
+// Set in an exit code to say a signal did it: kMvlSignaled | sig.
+#define kMvlSignaled 0x40000000
+
+int MvlProcPid(struct Machine *m);
+int MvlProcPpid(struct Machine *m);
+int MvlProcGetpgid(struct Machine *m, int pid);
+int MvlProcSetpgid(struct Machine *m, int pid, int pgid);
+
+// `m`, a forked process, is done. Keeps the status for its parent, tells the
+// parent (SIGCHLD), and lets go of the process's own children.
+void MvlProcExited(struct Machine *m, int rc);
+
+// A thread that isn't its process's first one called exit_group().
+void MvlProcExitFromThread(struct Machine *m, int rc);
+
+// wait4(): returns pid, 0 if WNOHANG and none is done yet, or -1 w/ errno.
+int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus);
+
+int MvlProcKill(struct Machine *m, int pid, int sig);
+int MvlProcTkill(struct Machine *m, int tid, int sig);
+void MvlProcSignal(struct Machine *m, int sig);
+
+// ---- time -----------------------------------------------------------------
+int MvlProcSetAlarm(struct Machine *m, const struct itimerval *neu,
+                    struct itimerval *old);
+struct timespec MvlProcNextAlarm(void);
+void MvlProcFireAlarms(struct timespec now);
+
+// Sleeps until `deadline`. Returns 0, or -1 w/ EINTR.
+int MvlProcSleep(struct Machine *m, struct timespec deadline);
+
+// ---- cleanup ---------------------------------------------------------------
+// Frees a process that was still around when its command ended.
+void MvlProcDiscard(struct Machine *m, struct Machine *running,
+                    bool independent_fds, struct Dll *fds_list);
+void MvlProcReset(void);
+
+#endif /* MVL_PROC_H_ */

@@ -1,0 +1,1249 @@
+diff --git a/blink/blink.c b/blink/blink.c
+index bf27e15..8e8f296 100644
+--- a/blink/blink.c
++++ b/blink/blink.c
+@@ -47,6 +47,10 @@
+ #include "sigwinch.h"
+ #include "stats.h"
+ #include "syscall.h"
++#ifdef __EMSCRIPTEN__
++#include "mvl_dispatch.h"
++#include "mvl_proc.h"
++#endif
+ #include "thread.h"
+ #include "tunables.h"
+ #include "util.h"
+@@ -167,6 +171,10 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
+          m->insyscall ? " while blink was running a system call" : "");
+     PrintDiagnostics(m);
+   }
++#ifdef __EMSCRIPTEN__
++  // Only this guest process ends. The host process is home to all of them.
++  SysExitGroup(m, kMvlSignaled | sig);
++#endif
+   if ((syssig = XlatSignal(sig)) == -1)
+     syssig = SIGKILL;
+   // if this happened inside a system call, then this thread might hold
+diff --git a/blink/close.c b/blink/close.c
+index 1cf8e9f..43869a4 100644
+--- a/blink/close.c
++++ b/blink/close.c
+@@ -31,6 +31,9 @@
+ #include "syscall.h"
+ #include "thread.h"
+ #include "vfs.h"
++#ifdef __EMSCRIPTEN__
++#include "mvl_proc.h"
++#endif
+ 
+ static int CloseFd(struct Fd *fd) {
+   int rc;
+@@ -39,12 +42,8 @@ static int CloseFd(struct Fd *fd) {
+   // Covers close(), close_range(), and O_CLOEXEC exec teardown — every path
+   // that retires a guest fd for good must drop its virtual-socket entry.
+   EmSockOnClose(fd->fildes);
+-  // Same coverage, for the file-backed pipe write-end refcount (fds.h's
+-  // MvlPipeRef) — this is the ONLY place a pipe write-end fd ever goes away
+-  // for good, so it's the right (and only) place to decrement.
+-  if (fd->pipe_ref && fd->pipe_is_write) {
+-    fd->pipe_ref->refcount--;
+-  }
++  // Same coverage, for the count of a pipe's open ends.
++  MvlPipeDrop(fd);
+ #endif
+   if (fd->dirstream) {
+     rc = VfsClosedir(fd->dirstream);
+@@ -55,6 +54,14 @@ static int CloseFd(struct Fd *fd) {
+   return rc;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// For dup2() and dup3(), which close what the new number stood for. `fd` is
++// no longer on a list.
++void EmCloseFd(struct Fd *fd) {
++  CloseFd(fd);
++}
++#endif
++
+ static int CloseFds(struct Dll *fds) {
+   int rc = 0;
+   struct Dll *e, *e2;
+@@ -70,8 +77,8 @@ static int CloseFds(struct Dll *fds) {
+ // Real fork(): when a child exits, the kernel closes every fd it held. That
+ // is not a nicety — it is what drops a pipe's last write-end reference and
+ // so what gives the reader a genuine EOF. We never did it, which is why an
+-// early-exiting reader (`seq 1 5 | head -2`) left MvlPipeRef.refcount stuck
+-// above 0 forever and wedged the fiber waiting in SysRead. See REAL-FORK.md.
++// early-exiting reader (`seq 1 5 | head -2`) left the pipe's writer waiting
++// forever. See REAL-FORK.md.
+ //
+ // Must go through CloseFd (not DestroyFds, which only frees the structs and
+ // leaks the host descriptors) so the pipe refcount and the fd callbacks run.
+diff --git a/blink/fds.c b/blink/fds.c
+index bd331ad..3368eb8 100644
+--- a/blink/fds.c
++++ b/blink/fds.c
+@@ -33,6 +33,9 @@
+ #include "macros.h"
+ #include "thread.h"
+ #include "vfs.h"
++#ifdef __EMSCRIPTEN__
++#include "mvl_proc.h"
++#endif
+ 
+ void InitFds(struct Fds *fds) {
+   fds->list = 0;
+@@ -73,7 +76,7 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
+       // wait out before concluding real EOF. See fds.h's MvlPipeRef comment.
+       if ((fd2->pipe_ref = fd->pipe_ref)) {
+         fd2->pipe_is_write = fd->pipe_is_write;
+-        if (fd2->pipe_is_write) fd2->pipe_ref->refcount++;
++        MvlPipeHold(fd2);
+       }
+     }
+   }
+diff --git a/blink/fds.h b/blink/fds.h
+index 65eff7b..021cd76 100644
+--- a/blink/fds.h
++++ b/blink/fds.h
+@@ -22,19 +22,10 @@ struct winsize;
+ // instant the read offset reaches the current end of content, regardless of
+ // whether a writer might still append more later — unlike a real pipe, which
+ // blocks until either more data arrives or every write end is closed. That
+-// distinction stopped being free once every fork (Phase 4) — including the
+-// implicit ones dash creates for each pipeline stage — went through the
+-// scheduler instead of running to completion before returning: nothing
+-// guarantees the writer stage runs (or finishes) before the reader stage
+-// gets its first turn now, so the reader can see "0 bytes so far" and wrongly
+-// conclude real EOF. This refcount is the fix: track how many write-end Fds
+-// (across every independent fork-child fd table a dup can land in) are still
+-// open for a given pipe, so the read side can tell "genuinely done" from
+-// "nothing written yet, try again" (see SysRead) — the same distinction a
+-// real kernel pipe makes internally.
+-struct MvlPipeRef {
+-  int refcount;  // live write-end Fd references; 0 = true EOF for the reader
+-};
++// distinction stopped being free once forked children started to run at the
++// same time as their parent. So each pipe counts its open ends, over all
++// processes. See mvl_proc.h.
++struct MvlPipeRef;
+ 
+ struct FdCb {
+   int (*close)(int);
+diff --git a/blink/machine.c b/blink/machine.c
+index 62538d0..c04a399 100644
+--- a/blink/machine.c
++++ b/blink/machine.c
+@@ -2440,6 +2440,9 @@ void Actor(struct Machine *mm) {
+   struct Machine *volatile m;
+ #else
+   struct Machine *m;
++#endif
++#ifdef __EMSCRIPTEN__
++  unsigned ticks = 0;
+ #endif
+   for (g_machine = mm, m = mm;;) {
+ #ifndef __CYGWIN__
+@@ -2451,11 +2454,7 @@ void Actor(struct Machine *mm) {
+       CheckForSignals(m);
+     }
+ #ifdef __EMSCRIPTEN__
+-    // Real CLONE_THREAD support (SCHEDULER-DESIGN.md, Phase 3): near-zero
+-    // cost when no thread has ever been spawned this command (the
+-    // overwhelmingly common case) — a single global bool read, no atomic,
+-    // no function call unless it's actually true.
+-    if (g_mvl_sched_active) MvlSchedMaybeYield();
++    if (!(++ticks % kMvlTickPeriod)) MvlSchedTick();
+ #endif
+   }
+ }
+@@ -2536,7 +2535,7 @@ int RunMachineUntilExit(struct Machine *m) {
+       // the moment THIS fork's exit has been consumed, so the next one
+       // starts clean.
+       m->system->exited = false;
+-      return m->system->exitcode & 255;
++      return m->system->exitcode;
+     }
+     if (rc == kMachineFatalSystemSignal) {
+       HandleFatalSystemSignal(m, &g_siginfo);
+diff --git a/blink/machine.h b/blink/machine.h
+index a5f53a9..690e280 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -98,12 +98,6 @@
+ #define PAGE_RSRV  0x0000000000000200  // PAGE_TA bits havent been chosen yet
+ #define PAGE_HOST  0x0000000000000400  // PAGE_TA bits point to system memory
+ #define PAGE_MAP   0x0000000000000800  // PAGE_TA bits are a linear host mmap
+-// Real fork() (REAL-FORK.md, __EMSCRIPTEN__ only): set on a leaf PTE that
+-// ALIASES another System's host page rather than owning it — installed by
+-// EmCopyAsCb for read-only pages it shares instead of copies. FreePage()
+-// must not Munmap/recycle the backing memory for such a PTE; only the
+-// System that originally reserved it may free it.
+-#define PAGE_NOOWN 0x0000000000000010
+ #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
+ #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
+ #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
+@@ -333,6 +327,12 @@ struct System {
+   struct rlimit_linux rlim[RLIM_NLIMITS_LINUX];
+   bool alarm_clamped;              // host alarm() shorter than requested
+   struct timespec alarm_deadline;  // monotonic time of requested alarm
++#ifdef __EMSCRIPTEN__
++  bool em_exiting;            // a thread called exit_group(em_exitrc)
++  int em_exitrc;              //
++  struct timespec em_alarm;   // when setitimer(ITIMER_REAL) is due, or 0
++  struct timespec em_alarm_interval;
++#endif
+ #ifdef HAVE_THREADS
+   pthread_cond_t_ machines_cond;
+   pthread_mutex_t_ machines_lock;
+@@ -496,6 +496,11 @@ struct Machine {               //
+   // table) rather than sharing the parent's, so its exit must tear both
+   // down. False for clone(CLONE_VM) threads. See REAL-FORK.md.
+   bool em_own_system;
++  int em_ppid;  // process that forked us. See mvl_proc.h for these
++  int em_pgid;  // process group, or 0 for the one the command started with
++  int em_chld_pid;  // what the next SIGCHLD is about
++  int em_chld_code;
++  int em_chld_status;
+ #endif
+   struct OpCache opcache[1];             //
+ };  //
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index ceba936..83b342b 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -41,6 +41,9 @@
+ #include "types.h"
+ #include "util.h"
+ #include "x86.h"
++#ifdef __EMSCRIPTEN__
++#include "mvl_proc.h"
++#endif
+ 
+ struct Allocator {
+   pthread_mutex_t_ lock;
+@@ -683,19 +686,10 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
+   long pagesize;
+   unassert(entry & PAGE_V);
+ #ifdef __EMSCRIPTEN__
+-  if (entry & PAGE_NOOWN) {
+-    // Real fork() shared read-only page (REAL-FORK.md): this System never
+-    // owned the backing memory, it only aliased another System's PTE, so
+-    // there is nothing here to Munmap/recycle — just drop our accounting.
+-    // PAGE_FILE is deliberately left alone: this System's s->filemaps was
+-    // never populated for this virt (EmCopyAsCb installs the leaf directly,
+-    // bypassing AddFileMapViaMap), so UnmarkFilePage would be a no-op scan
+-    // anyway; skipping the whole block just avoids that pointless walk.
+-    // Exec-page invalidation must STILL be reported: an in-place execve
+-    // (SysExecve's normal path, which a real-fork child now takes) unmaps
+-    // shared .text and loads a new binary at possibly the same addresses —
+-    // without this flag InvalidateSystem never tells machines to drop their
+-    // stale decoded instructions.
++  if ((entry & PAGE_HOST) && MvlPageDrop(entry & PAGE_TA)) {
++    // Another process still uses this page (see EmCopyAsCb), so only our own
++    // accounting goes. Invalidation must STILL be reported, since an execve()
++    // may load other code at the same address.
+     if (!(entry & PAGE_XD) && !(entry & PAGE_RSRV)) {
+       *executable_code_was_made_non_executable = true;
+     }
+diff --git a/blink/pipe.c b/blink/pipe.c
+index 9d9202e..b5af9c4 100644
+--- a/blink/pipe.c
++++ b/blink/pipe.c
+@@ -34,6 +34,9 @@
+ #include "syscall.h"
+ #include "thread.h"
+ #include "vfs.h"
++#ifdef __EMSCRIPTEN__
++#include "mvl_proc.h"
++#endif
+ #include "xlat.h"
+ 
+ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
+@@ -90,17 +93,15 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
+       LOCK(&m->system->fds.lock);
+       unassert(rfdo = AddFd(&m->system->fds, rfd, O_RDONLY | oflags));
+       unassert(wfdo = AddFd(&m->system->fds, wfd, O_WRONLY | oflags));
+-      // See fds.h's MvlPipeRef comment: lets SysRead tell "writer hasn't run
+-      // yet" from "writer is genuinely done" now that pipeline-stage forks
+-      // are no longer guaranteed to run to completion before the next one
+-      // starts. refcount starts at 1 for the write end just created here;
+-      // ForkFd/CloseFd keep it in sync as this fd gets duplicated/closed.
+-      if ((ref = (struct MvlPipeRef *)calloc(1, sizeof(*ref)))) {
+-        ref->refcount = 1;
++      if ((ref = MvlPipeNew(rfd, wfd))) {
+         rfdo->pipe_ref = ref;
+         rfdo->pipe_is_write = false;
+         wfdo->pipe_ref = ref;
+         wfdo->pipe_is_write = true;
++        if (flags & O_NDELAY_LINUX) {
++          MvlPipeSetNonblock(rfdo, true);
++          MvlPipeSetNonblock(wfdo, true);
++        }
+       }
+       UNLOCK(&m->system->fds.lock);
+     }
+diff --git a/blink/signal.c b/blink/signal.c
+index d8766c9..2b7448e 100644
+--- a/blink/signal.c
++++ b/blink/signal.c
+@@ -34,6 +34,11 @@
+ #include "thread.h"
+ #include "util.h"
+ #include "xlat.h"
++#ifdef __EMSCRIPTEN__
++#include "syscall.h"
++#include "mvl_dispatch.h"
++#include "mvl_proc.h"
++#endif
+ 
+ bool IsSignalIgnoredByDefault(int sig) {
+   return sig == SIGURG_LINUX ||   //
+@@ -97,6 +102,13 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
+   // capture the current state of the machine
+   Write32(sf.si.signo, sig);
+   Write32(sf.si.code, code);
++#ifdef __EMSCRIPTEN__
++  if (sig == SIGCHLD_LINUX && m->em_chld_pid) {
++    Write32(sf.si.code, m->em_chld_code);
++    Write32(sf.si.pid, m->em_chld_pid);
++    Write32(sf.si.status, m->em_chld_status);
++  }
++#endif
+   if (sig == SIGILL_LINUX ||   //
+       sig == SIGFPE_LINUX ||   //
+       sig == SIGSEGV_LINUX ||  //
+@@ -345,6 +357,10 @@ void EnqueueSignal(struct Machine *m, int sig) {
+ 
+ void CheckForSignals(struct Machine *m) {
+   int sig;
++#ifdef __EMSCRIPTEN__
++  if (m->system->em_exiting && !MvlSchedIsThread())
++    SysExitGroup(m, m->system->em_exitrc);
++#endif
+   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
+     SysExit(m, 0);
+ #ifdef HAVE_JIT
+diff --git a/blink/syscall.c b/blink/syscall.c
+index d295d1f..9e823e6 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -92,6 +92,7 @@ extern FILE *g_mvldbg;
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+ #include "mvl_dispatch.h"
++#include "mvl_proc.h"
+ #endif
+ 
+ #ifdef __HAIKU__
+@@ -156,10 +157,7 @@ static int SystemIoctl(int fd, unsigned long request, ...) {
+ // user input.
+ 
+ int em_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+-  int ret = VfsPoll(fds, nfds, timeout);
+-  if (ret == 0)
+-    emscripten_sleep(50);
+-  return ret;
++  return VfsPoll(fds, nfds, timeout);
+ }
+ 
+ ssize_t em_readv(int fd, const struct iovec *iov, int iovcnt) {
+@@ -168,7 +166,8 @@ ssize_t em_readv(int fd, const struct iovec *iov, int iovcnt) {
+     struct pollfd pfd;
+     pfd.fd = fd;
+     pfd.events = POLLIN;
+-    while (em_poll(&pfd, 1, 50) == 0) {
++    while (em_poll(&pfd, 1, 0) == 0) {
++      emscripten_sleep(50);
+     }
+   }
+   size_t ret = VfsReadv(fd, iov, iovcnt);
+@@ -230,6 +229,9 @@ const char *GetDirFildesPath(struct System *s, int fildes) {
+ }
+ 
+ void SignalActor(struct Machine *m) {
++#ifdef __EMSCRIPTEN__
++  unsigned ticks = 0;
++#endif
+   for (;;) {
+     STATISTIC(++interps);
+     JitlessDispatch(DISPATCH_NOTHING);
+@@ -238,6 +240,11 @@ void SignalActor(struct Machine *m) {
+         break;
+       CheckForSignals(m);
+     }
++#ifdef __EMSCRIPTEN__
++    // A handler that leaves with siglongjmp() runs the rest of its program
++    // in here, so this has to be as good a loop as Actor().
++    if (!(++ticks % kMvlTickPeriod)) MvlSchedTick();
++#endif
+   }
+ }
+ 
+@@ -276,6 +283,10 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
+   bool res, restart;
+   int sig, delivered;
+   // an actual i/o call just received EINTR from the kernel
++#ifdef __EMSCRIPTEN__
++  if (m->system->em_exiting && !MvlSchedIsThread())
++    SysExitGroup(m, m->system->em_exitrc);
++#endif
+ HandleSomeMoreInterrupts:
+   // determine if there's any signals pending for our guest
+   Put64(m->ax, -EINTR_LINUX);
+@@ -361,15 +372,16 @@ static void ClearChildTid(struct Machine *m) {
+ #endif
+ }
+ 
+-#ifdef __EMSCRIPTEN__
+-static void EmStashChildStatus(int, int);  // defined below; forward-declared
+-                                            // for use here.
+-#endif
+-
+ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
+   THR_LOGF("pid=%d tid=%d SysExitGroup", m->system->pid, m->tid);
+   ClearChildTid(m);
+ #ifdef __EMSCRIPTEN__
++  if (!(rc & kMvlSignaled))
++    rc &= 255;
++  if (MvlSchedIsThread()) {
++    MvlProcExitFromThread(m, rc);
++    HaltMachine(m, kMachineExitTrap);
++  }
+   // Either flavour of scheduled fork child: em_vfork_child (shared System)
+   // or em_own_system (real fork, private System — REAL-FORK.md). Both must
+   // stash a status and halt THIS machine. Falling through to the
+@@ -388,9 +400,11 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
+     // using this Machine's own tid (== the pid Fork() returned to the
+     // parent), and halt THIS machine only — no System-level state
+     // touched, so concurrent siblings can't collide.
+-    EmStashChildStatus(m->tid, rc);  // encodes WIFEXITED internally
++    MvlProcExited(m, rc);
+     HaltMachine(m, kMachineExitTrap);
+   }
++  if ((rc & kMvlSignaled) && !m->system->trapexit)
++    rc = 128 + (rc & 127);  // what a shell says about it
+ #endif
+   if (m->system->isfork) {
+ #ifndef NDEBUG
+@@ -411,6 +425,10 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
+       m->system->exitcode = rc;
+       HaltMachine(m, kMachineExitTrap);
+     }
++#ifdef __EMSCRIPTEN__
++    // exit() ends the command, not the host process, so nobody else would.
++    EmCloseAllFds(m->system);
++#endif
+     FreeMachine(m);
+ #ifdef HAVE_JIT
+     ShutdownJit();
+@@ -593,13 +611,6 @@ static int SysVfork(struct Machine *m) {
+ // parent and child continuing to run concurrently would hang (the "parent"
+ // doesn't resume until the "child" exits/execs).
+ 
+-#define EM_MAX_CHILDREN 64
+-static struct {
+-  int pid;
+-  int status;
+-  bool used;
+-} g_em_children[EM_MAX_CHILDREN];
+-
+ // CHILD-PID-COLLISION-BUG.md. Deliberately NOT reset by em_reset_children()
+ // below: the bug it fixes is two independent fork lineages colliding on a
+ // pid WITHIN one top-level command (e.g. subagent spawning concurrent
+@@ -620,43 +631,16 @@ unsigned g_em_next_child_pid = 0;
+ // have forked in this worker (observed: a 3rd command in one session).
+ void em_reset_children(void);
+ void em_reset_children(void) {
+-  memset(g_em_children, 0, sizeof(g_em_children));
+-#ifdef __EMSCRIPTEN__
+   MvlSchedReset();
+-#endif
++  MvlProcReset();
+ }
+ 
+-static void EmStashChildStatus(int pid, int exitcode) {
+-  int i;
+-  for (i = 0; i < EM_MAX_CHILDREN; ++i) {
+-    if (!g_em_children[i].used) {
+-      g_em_children[i].used = true;
+-      g_em_children[i].pid = pid;
+-      g_em_children[i].status = (exitcode & 255) << 8;  // WIFEXITED encoding
+-      return;
+-    }
+-  }
+-  LOGF("too many pending vfork children awaiting wait4()");
++// Asks the running command to end. The host may call this at any time.
++void em_stop(void);
++void em_stop(void) {
++  MvlSchedStop();
+ }
+ 
+-// Finds and consumes (removes) a stashed child status. wpid<=0 matches any.
+-// Returns the matched pid, or -1 if none found.
+-static int EmReapChildStatus(int wpid, int *out_status) {
+-  int i;
+-  for (i = 0; i < EM_MAX_CHILDREN; ++i) {
+-    if (g_em_children[i].used &&
+-        (wpid <= 0 || g_em_children[i].pid == wpid)) {
+-      int found_pid = g_em_children[i].pid;
+-      *out_status = g_em_children[i].status;
+-      g_em_children[i].used = false;
+-      return found_pid;
+-    }
+-  }
+-  return -1;
+-}
+-
+-void EmDbgf(const char *fmt, ...);
+-
+ // Walk every present leaf PTE, in ascending virt order.
+ static void EmWalkLeaves(struct System *s,
+                          void (*cb)(void *arg, i64 virt, u64 entry, u8 *mi),
+@@ -697,8 +681,7 @@ static void EmWalkLeaves(struct System *s,
+ // into DST at VIRT, creating intermediate page-table levels as needed.
+ // Mirrors ReserveVirtual's intermediate-table walk (memorymalloc.c) but
+ // stores a caller-supplied entry at the leaf instead of allocating fresh
+-// backing memory. Caller must OR PAGE_NOOWN into entry first, so FreePage()
+-// never frees memory this System doesn't own (REAL-FORK.md).
++// backing memory.
+ static bool EmInstallSharedLeaf(struct System *s, i64 virt, u64 entry) {
+   u8 *mi;
+   u64 pt;
+@@ -724,7 +707,7 @@ static bool EmInstallSharedLeaf(struct System *s, i64 virt, u64 entry) {
+ // System, so the child's writes are genuinely private (REAL-FORK.md).
+ // Reuses EmWalkLeaves. Read-only pages (.text and friends) can never
+ // diverge without an mprotect() neither dash nor toybox issues, so they're
+-// SHARED (PTE aliased, PAGE_NOOWN-tagged) rather than copied — which is
++// SHARED (PTE aliased, and counted by MvlPageHold) rather than copied — which is
+ // also what makes this safe: writing into a genuinely read-only host page
+ // (file-backed PROT_READ|PROT_EXEC host mmap) is a real SIGSEGV, confirmed
+ // via lldb, so copying them by reserving-writable-then-restoring-read-only
+@@ -743,17 +726,13 @@ static void EmCopyAsCb(void *arg, i64 virt, u64 entry, u8 *mi) {
+   (void)mi;
+   if (cx->failed) return;
+   if (!(entry & PAGE_RW)) {
+-    // Read-only in the parent: share the exact same backing. PAGE_NOOWN only
+-    // when there IS backing to alias (PAGE_HOST): a bare anonymous
+-    // reservation has none, and must not be tagged — HandlePageFault
+-    // preserves every flag but PAGE_TA/PAGE_RSRV when it materializes, so a
+-    // tagged reservation would become a materialized page FreePage refuses
+-    // to recycle even though the child allocated (owns) it.
+-    u64 tag = (entry & PAGE_HOST) ? PAGE_NOOWN : 0;
+-    if (!EmInstallSharedLeaf(cx->dst->system, virt, entry | tag)) {
++    // Read-only in the parent: share the exact same backing, if there is any
++    // yet. Whichever process lets go of it last frees it.
++    if (!EmInstallSharedLeaf(cx->dst->system, virt, entry)) {
+       cx->failed = true;
+       return;
+     }
++    if (entry & PAGE_HOST) MvlPageHold(entry & PAGE_TA);
+     if (entry & PAGE_RSRV) {
+       cx->dst->system->memstat.reserved += 1;
+     } else {
+@@ -774,9 +753,10 @@ static void EmCopyAsCb(void *arg, i64 virt, u64 entry, u8 *mi) {
+     return;
+   }
+   cx->npages++;
+-  if (!(entry & PAGE_RSRV)) {
+-    // Materialized in the parent: copy the bytes, which also materializes
+-    // the child's page.
++  if (!(entry & PAGE_RSRV) || (entry & PAGE_HOST)) {
++    // It has contents: copy the bytes, which also materializes the child's
++    // page. A page of a mapped file has them from the start, even while it's
++    // still reserved because the parent never touched it.
+     if ((host = FindHostPage(entry))) {
+       if (CopyToUser(cx->dst, virt, host, 4096) == -1) {
+         cx->failed = true;
+@@ -840,7 +820,7 @@ void EmDbgf(const char *fmt, ...);
+ // Real fork/vfork-backed background jobs (SCHEDULER-DESIGN.md, Phase 4).
+ // The fiber driver for a scheduled fork child: mirrors MvlThreadEntry
+ // (mvl_dispatch.c) but lives here because completing a fork child needs
+-// EmStashChildStatus/g_em_children, which mvl_dispatch.c deliberately
++// MvlProcExited (mvl_proc.c), which mvl_dispatch.c deliberately
+ // doesn't know about (it's syscall.c-private, reused as-is from the old
+ // synchronous path).
+ static void EmForkChildEntry(struct Machine *m) {
+@@ -866,7 +846,7 @@ static void EmForkChildEntry(struct Machine *m) {
+     // this and us reading it right now, no Actor()/guest-instruction
+     // execution runs in between). Reset immediately so a sibling
+     // scheduled fork child sharing this System never misreads it.
+-    EmStashChildStatus(m->tid, m->system->exitcode);
++    MvlProcExited(m, m->system->exitcode);
+     m->system->exited = false;
+   }
+   // Else: SysExitGroup's own em_vfork_child branch already stashed status
+@@ -881,7 +861,18 @@ static void EmForkChildEntry(struct Machine *m) {
+   // what releases a pipe's last write end so the reader finally sees EOF
+   // (REAL-FORK.md). Do it BEFORE handing control away — after
+   // MvlSchedThreadExitAndYield this fiber never runs again.
+-  if (m->em_own_system) {
++  if (!m->em_own_system) {
++    // A posix_spawn child. If it never exec'd then it still has the fd table
++    // it was spawned with; if it did, SysExecve closed that already. Either
++    // way only the machine is left, and the System is its parent's.
++    if (MvlSchedIsBeforeExec(m->tid)) {
++      EmCloseAllFds(m->system);
++      MvlSchedEndFds(false);
++    }
++    FreeMachine(m);
++    g_machine = 0;
++  } else {
++    MvlSchedDropThreads(m->system);
+     // FreeMachine alone is the whole teardown: it dll_removes m from
+     // s->machines itself, and — because a real-fork child is always its
+     // System's only machine — takes the orphan branch and calls
+@@ -921,6 +912,7 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+   s2->pid = (g_em_next_child_pid++ & (kMaxThreadIds - 1)) + kMinThreadId;
+   s2->exec = m->system->exec;
+   memcpy(s2->rlim, m->system->rlim, sizeof(s2->rlim));
++  memcpy(s2->hands, m->system->hands, sizeof(s2->hands));
+   s2->automap = m->system->automap;
+   s2->brk = m->system->brk;
+   // NewSystem does NOT create the page-table root — only LoadProgram
+@@ -974,6 +966,7 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+     // into a real-fork child: a vfork child execve()s on a throwaway
+     // Machine; a real-fork child execve()s in place, correctly.
+     m2->em_vfork_child = false;
++    m2->em_ppid = MvlProcPid(m);
+   }
+   // Copy the fd table. fork() gives the child its own table whose entries
+   // reference the SAME open file descriptions (shared file offsets) — which
+@@ -1003,7 +996,10 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+ }
+ 
+ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
++  int pid;
++  bool waited = false;
+   struct Machine *m2;
++  struct sigaction_linux hands[64];
+   (void)flags;
+   (void)ctid;
+   // Real fork() — no CLONE_VM, no caller-supplied stack — means the child
+@@ -1057,6 +1053,12 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   // doesn't overlap the parent's, nothing more to do.
+   Put64(m2->sp, stack);
+   m2->em_vfork_child = true;  // ends the sharing on execve — see SysExecve.
++  m2->em_own_system = false;
++  m2->em_ppid = MvlProcPid(m);
++  // The child gets a copy of the signal handlers, and posix_spawn resets some
++  // of them before it execs. They live on the System it still shares with us,
++  // so ours are put back once it has moved on.
++  memcpy(hands, m->system->hands, sizeof(hands));
+   if (MvlSchedSpawnWithEntry(m2, EmForkChildEntry, EmDupFdsForChild(m)) != 0) {
+ #ifdef MVL_NATIVE_DEBUG
+     fprintf(g_mvldbg, "[Fork] MvlSchedSpawnWithEntry FAILED\n");
+@@ -1070,7 +1072,13 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   fprintf(g_mvldbg, "[Fork] scheduled child_pid=%d m2=%p m2->system=%p\n",
+           m2->tid, (void *)m2, (void *)m2->system);
+ #endif
+-  return m2->tid;  // OpSyscall writes this to m->ax for the resumed parent
++  // vfork semantics: we don't run again until the child has exec'd or exited.
++  pid = m2->tid;
++  while (MvlSchedIsBeforeExec(pid)) {
++    MvlSchedWait(&waited, GetMaxTime(), false);
++  }
++  memcpy(m->system->hands, hands, sizeof(hands));
++  return pid;  // OpSyscall writes this to m->ax for the resumed parent
+ }
+ 
+ static int SysFork(struct Machine *m) {
+@@ -1197,6 +1205,7 @@ static void EmSockBeforeRead(struct Machine *m, i32 fildes) {
+   snprintf(ip, sizeof(ip), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+   respptr = em_http_fetch(ip, (p[0] << 8) | p[1], (const u8 *)req,
+                           (int)reqlen, &resplen);
++  MvlSchedCheckStop();
+   free(req);
+   unassert(!ftruncate(fildes, 0));
+   lseek(fildes, 0, SEEK_SET);
+@@ -1558,6 +1567,9 @@ static int SysFutexWait(struct Machine *m,  //
+                         i32 op,             //
+                         u32 expect,         //
+                         i64 timeout_addr) {
++#ifdef __EMSCRIPTEN__
++  bool waited = false;
++#endif
+   int rc;
+   u8 *mem;
+   struct Futex *f;
+@@ -1619,26 +1631,14 @@ static int SysFutexWait(struct Machine *m,  //
+       rc = 0;
+     } else {
+ #ifdef __EMSCRIPTEN__
+-      if (g_mvl_sched_active) {
+-        // Real CLONE_THREAD support (SCHEDULER-DESIGN.md, Phase 3):
+-        // pthread_cond_timedwait would block this process's ONE real OS
+-        // thread — since every spawned thread is a fiber sharing it, that
+-        // stalls the ENTIRE scheduler, not just this fiber, and nothing
+-        // will ever wake it (there's no other real OS thread to signal
+-        // the condvar). Give another ready fiber a turn instead, then
+-        // recheck — matches this loop's existing "woke up, go recheck the
+-        // condition" contract, just via cooperative yield instead of a
+-        // real timed wait. `tick` must track real elapsed time here (not
+-        // the polling-interval stepping below) or the outer loop's own
+-        // deadline check would never fire.
+-        UNLOCK(&f->lock);
+-        MvlSchedYieldOnce();
+-        LOCK(&f->lock);
+-        tick = GetTime();
+-        rc = ETIMEDOUT;
+-      } else
+-#endif
+-      {
++      // Threads are fibers on one host thread, so blocking that would stop
++      // them all, including the one that is going to wake us.
++      UNLOCK(&f->lock);
++      MvlSchedWait(&waited, deadline, false);
++      LOCK(&f->lock);
++      tick = GetTime();
++      rc = ETIMEDOUT;
++#else
+       tick = AddTime(tick, FromMilliseconds(kPollingMs));
+       if (CompareTime(tick, deadline) > 0)
+         tick = deadline;
+@@ -1648,7 +1648,7 @@ static int SysFutexWait(struct Machine *m,  //
+       } else {
+         THR_LOGF("futex wait returned %s", DescribeHostErrno(rc));
+       }
+-    }
++#endif
+     }
+     UNLOCK(&f->lock);
+   } while (rc == ETIMEDOUT && CompareTime(tick, deadline) < 0);
+@@ -2396,8 +2396,7 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
+   }
+     if ((fd = GetFd(&m->system->fds, newfildes))) {
+       dll_remove(&m->system->fds.list, &fd->elem);
+-    VfsClose(fd->realfd);
+-      FreeFd(fd);
++      EmCloseFd(fd);
+     }
+   // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
+   // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
+@@ -2427,8 +2426,7 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
+   }
+     if ((fd = GetFd(&m->system->fds, newfildes))) {
+       dll_remove(&m->system->fds.list, &fd->elem);
+-    VfsClose(fd->realfd);
+-      FreeFd(fd);
++      EmCloseFd(fd);
+     }
+   // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
+   // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
+@@ -3633,29 +3631,17 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+     return -1;
+   if ((oflags & O_ACCMODE) == O_WRONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (size && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
++    return rc;
++#endif
+   if (size) {
+     InitIovs(&iv);
+     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
+       INTERRUPTIBLE(!norestart, rc = readv_impl(realfd, iv.p, iv.i));
+ #ifdef __EMSCRIPTEN__
+-      // fd->cb->readv on a file-backed pipe read-end (fds.h's MvlPipeRef) is
+-      // an ordinary regular-file read: rc==0 means "at the current end of
+-      // content", not "the writer is done" — those used to be the same fact
+-      // (every fork ran to completion before the next one started), but
+-      // Phase 4 stopped guaranteeing that for pipeline-stage forks too. If a
+-      // write end is still open somewhere, this is "nothing written yet",
+-      // not real EOF — yield and let the writer's fiber run, then look
+-      // again. Ends the moment either more data shows up (rc>0, loop exits
+-      // normally) or the last write end closes (refcount hits 0, genuine
+-      // EOF, matches what a real blocking pipe read would do).
+-      if (rc == 0 && fd->pipe_ref && !fd->pipe_is_write) {
+-        int spins = 0;
+-        while (rc == 0 && fd->pipe_ref->refcount > 0 && g_mvl_sched_active &&
+-               ++spins < 200000) {
+-          MvlSchedYieldOnce();
+-          RESTARTABLE(rc = readv_impl(realfd, iv.p, iv.i));
+-        }
+-      }
++      if (rc > 0 && fd->pipe_ref)
++        MvlPipeTrim(fd->pipe_ref);
+ #endif
+       if (rc != -1)
+         SetWriteAddr(m, addr, rc);
+@@ -3701,6 +3687,10 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+     return -1;
+   if ((oflags & O_ACCMODE) == O_RDONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (size && fd->pipe_ref && MvlPipeWait(m, fildes) == -1)
++    return HandleSigpipe(m, -1, 0);
++#endif
+   if (size) {
+     InitIovs(&iv);
+     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
+@@ -3839,12 +3829,20 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+     return -1;
+   if ((oflags & O_ACCMODE) == O_WRONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (iovlen && offset == -1 && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
++    return rc;
++#endif
+   if (iovlen) {
+     InitIovs(&iv);
+     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
+       if (iv.i) {
+         if (offset == -1) {
+           INTERRUPTIBLE(!norestart, rc = readv_impl(realfd, iv.p, iv.i));
++#ifdef __EMSCRIPTEN__
++          if (rc > 0 && fd->pipe_ref)
++            MvlPipeTrim(fd->pipe_ref);
++#endif
+         } else if (offset < 0) {
+           return einval();
+         } else if (offset > NUMERIC_MAX(off_t)) {
+@@ -3895,6 +3893,10 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+     return -1;
+   if ((oflags & O_ACCMODE) == O_RDONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (iovlen && offset == -1 && fd->pipe_ref && MvlPipeWait(m, fildes) == -1)
++    return HandleSigpipe(m, -1, 0);
++#endif
+   if (iovlen) {
+     InitIovs(&iv);
+     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
+@@ -3954,6 +3956,19 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
+   ssize_t got, done, wrote;
+   u8 *buf, *offsetp = 0;
+   size_t chunk, maxchunk = 16384;
++#ifdef __EMSCRIPTEN__
++  {
++    // This works on host descriptors, which a pipe or a forked process's file
++    // isn't. Programs copy by themselves when they're told it can't be done.
++    struct Fd *in = GetFd(&m->system->fds, in_fd);
++    struct Fd *out = GetFd(&m->system->fds, out_fd);
++    if (!in || !out)
++      return ebadf();
++    if (in->pipe_ref || out->pipe_ref || in->realfd != in_fd ||
++        out->realfd != out_fd)
++      return einval();
++  }
++#endif
+   if ((out_oflags = CheckFdAccess(m, out_fd, true, EBADF)) == -1)
+     return -1;
+   if (CheckFdAccess(m, in_fd, false, EBADF) == -1)
+@@ -4814,6 +4829,9 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
+     if (VfsFcntl(fd->realfd, F_SETFL, fl) != -1) {
+       fd->oflags &= ~SETFL_FLAGS;
+       fd->oflags |= fl;
++#ifdef __EMSCRIPTEN__
++      MvlPipeSetNonblock(fd, !!(arg & O_NDELAY_LINUX));
++#endif
+       rc = 0;
+     } else {
+       rc = -1;
+@@ -5231,6 +5249,7 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
+ // blink.c, needed there because that path builds a fresh System) is not
+ // replicated — it's a no-op here anyway since we never touch s->hands.
+ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
++  int sig;
+   char *prog, **argv, **envp;
+   sigset_t block;
+   if (!(prog = CopyStr(m, pa))) return -1;
+@@ -5270,18 +5289,24 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+     g_machine = m2;
+     m2->system->exec = m->system->exec;
+     memcpy(m2->system->rlim, m->system->rlim, sizeof(m2->system->rlim));
++    for (sig = 1; sig <= 64; ++sig) {
++      if (Read64(m->system->hands[sig - 1].handler) == SIG_IGN_LINUX) {
++        Write64(m2->system->hands[sig - 1].handler, SIG_IGN_LINUX);
++      }
++    }
++    m2->system->pid = m2->tid = m->tid;
++    m2->em_ppid = m->em_ppid;
++    m2->em_pgid = m->em_pgid;
++    m2->sigmask = m->sigmask;
++    m2->signals = m->signals;
+     m2->system->fds.list = m->system->fds.list;  // inherit redirected fds
+-    // The live fd ring now moves with m2 (its opens/closes update
+-    // m2->system->fds.list, not m->system's) — point the dispatcher's
+-    // save/install at the nested System for the duration, or a yield
+-    // during the nested run re-installs a stale pre-exec head and
+-    // cross-splices this table with a concurrently-running fiber's (see
+-    // MvlSchedSetNestedFds in mvl_dispatch.c).
+-    MvlSchedSetNestedFds(m2->system);
++    // That table belongs to m2 now, and the parent gets its own back.
++    m->system->fds.list = 0;
++    MvlSchedEndFds(true);
+     LoadProgram(m2, prog, prog, argv, envp, NULL);
+     status = RunMachineUntilExit(m2);
+-    MvlSchedSetNestedFds(0);  // re-syncs our fd view from m2's final head
+-    m2->system->fds.list = 0;  // detach: those fds belong to the parent/host
++    MvlSchedDropThreads(m2->system);
++    EmCloseAllFds(m2->system);
+     FreeMachine(m2);
+     g_machine = saved_g;
+     m->system->exited = true;
+@@ -5307,8 +5332,12 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+   }
+   SYS_LOGF("execve(%s) [in-place, wasm]", prog);
+   SysCloseExec(m->system);
+-  ResetTimerDispositions(m->system);
+-  ResetSignalDispositions(m->system);
++  // Alarms survive execve(), and so do ignored signals. Handlers don't.
++  for (sig = 1; sig <= 64; ++sig) {
++    if (Read64(m->system->hands[sig - 1].handler) != SIG_IGN_LINUX) {
++      memset(&m->system->hands[sig - 1], 0, sizeof(m->system->hands[0]));
++    }
++  }
+   unassert(!FreeVirtual(m->system, -0x800000000000, 0x1000000000000));
+   LoadProgram(m, prog, prog, argv, envp, NULL);
+   unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
+@@ -5316,8 +5345,8 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+   return 0;  // never observed: the interpreter resumes at the new m->ip
+ }
+ 
+-// No host wait4()/waitpid() exists for our synthesized pids — Fork() (above)
+-// already ran every child to completion and stashed its exit status.
++// No host wait4()/waitpid() exists for our synthesized pids. MvlProcExited
++// keeps the exit statuses, and MvlProcWait finds them.
+ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
+                     int options, i64 opt_out_rusage_addr) {
+   int rc, status;
+@@ -5330,29 +5359,8 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
+        !IsValidMemory(m, opt_out_rusage_addr, sizeof(grusage), PROT_WRITE))) {
+     return -1;
+   }
+-  rc = EmReapChildStatus(pid, &status);
+-  // Real fork/vfork-backed background jobs (SCHEDULER-DESIGN.md, Phase 4):
+-  // Fork() no longer runs children synchronously before returning — the
+-  // awaited child may genuinely still be running (scheduled concurrently,
+-  // not yet reaped) rather than nonexistent. Yield repeatedly via the
+-  // scheduler instead of immediately failing, matching real wait4()'s
+-  // blocking semantics. MvlSchedHasLiveChild distinguishes "still running"
+-  // from "no such child" — without it, waiting on a bogus pid would spin
+-  // forever instead of correctly failing with ECHILD below.
+-  {
+-    int spins = 0;
+-    while (rc == -1 && MvlSchedHasLiveChild(pid) && ++spins < 500000) {
+-      MvlSchedYieldOnce();
+-      rc = EmReapChildStatus(pid, &status);
+-    }
+-  }
+-  if (rc == -1) {
+-    // Either genuinely no such child was ever forked/spawned, or (pre-
+-    // Phase-4 wording, still true when nothing's ever been scheduled)
+-    // the caller passed a pid we never spawned, or called wait() twice
+-    // for the same child.
+-    return echild();
+-  }
++  if ((rc = MvlProcWait(m, pid, !!(options & WNOHANG), &status)) <= 0)
++    return rc;
+   if (opt_out_wstatus_addr) {
+     Write32(gwstatusb, status);
+     CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb, sizeof(gwstatusb));
+@@ -5672,6 +5680,10 @@ static void UnclampItimerReal(struct System *s, struct itimerval *it) {
+ 
+ static int Getitimer(struct Machine *m, int which, struct itimerval *it) {
+   int rc;
++#ifdef __EMSCRIPTEN__
++  if (which == ITIMER_REAL_LINUX)
++    return MvlProcSetAlarm(m, 0, it);
++#endif
+ #ifdef HAVE_ITIMER_LIMIT
+   if (which == ITIMER_REAL_LINUX) {
+     LOCK(&m->system->sig_lock);
+@@ -5687,6 +5699,10 @@ static int Getitimer(struct Machine *m, int which, struct itimerval *it) {
+ static int Setitimer(struct Machine *m, int which, struct itimerval *neu,
+                      struct itimerval *old) {
+   int rc;
++#ifdef __EMSCRIPTEN__
++  if (which == ITIMER_REAL_LINUX)
++    return MvlProcSetAlarm(m, neu, old);
++#endif
+ #ifdef HAVE_ITIMER_LIMIT
+   if (which == ITIMER_REAL_LINUX) {
+     bool clamped = false;
+@@ -5811,21 +5827,14 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
+       return 0;
+     ts = SubtractTime(deadline, now);
+ #ifdef __EMSCRIPTEN__
+-    if (g_mvl_sched_active) {
+-      // Real fork/vfork-backed background jobs (SCHEDULER-DESIGN.md, Phase
+-      // 4): a real blocking nanosleep() here would block the ONE real OS
+-      // thread every fiber shares for up to the full requested duration —
+-      // the exact SysFutexWait hazard already fixed for futex waits.
+-      // Yield cooperatively instead and recheck the deadline; this only
+-      // suspends THIS fiber, not the whole scheduler, letting the parent's
+-      // wait4() (and any other ready fiber) make progress meanwhile.
+-      MvlSchedYieldOnce();
+-    } else
+-#endif
++    if (MvlProcSleep(m, deadline)) {
++      if (true) {
++#else
+     if (HostNanosleep(&ts, 0)) {
+       unassert(errno == EINTR);
+       // this may run a guest signal handler before returning
+       if (CheckInterrupt(m, false)) {
++#endif
+         // a signal was delivered or is about to be delivered
+         if (rem) {
+           // rem is only updated when -1 w/ eintr is returned
+@@ -5863,6 +5872,29 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
+   }
+   req.tv_sec = Read64(gtimespec.sec);
+   req.tv_nsec = Read64(gtimespec.nsec);
++#ifdef __EMSCRIPTEN__
++  {
++    // GetTime() is what the scheduler sleeps by, so measure against that.
++    struct timespec now, start = GetTime();
++    if (flags) {
++      if (clock_gettime(sysclock, &now))
++        return -1;
++      if (CompareTime(req, now) <= 0)
++        return 0;
++      req = SubtractTime(req, now);
++    }
++    if (!MvlProcSleep(m, AddTime(start, req)))
++      return 0;
++    if (!flags && remaddr) {
++      now = SubtractTime(GetTime(), start);
++      rem = CompareTime(now, req) < 0 ? SubtractTime(req, now) : GetZeroTime();
++      Write64(gtimespec.sec, rem.tv_sec);
++      Write64(gtimespec.nsec, rem.tv_nsec);
++      CopyToUserWrite(m, remaddr, &gtimespec, sizeof(gtimespec));
++    }
++    return -1;
++  }
++#endif
+ TryAgain:
+ #if defined(TIMER_ABSTIME) && !defined(__OpenBSD__)
+   flags = flags & TIMER_ABSTIME_LINUX ? TIMER_ABSTIME : 0;
+@@ -5931,10 +5963,17 @@ static int SigsuspendPolyfill(struct Machine *m, u64 mask) {
+   long nanos;
+   u64 oldmask;
+   struct timespec ts;
++#ifdef __EMSCRIPTEN__
++  bool waited = false;
++#endif
+   oldmask = m->sigmask;
+   m->sigmask = mask;
+   nanos = 1;
+   while (!CheckInterrupt(m, false)) {
++#ifdef __EMSCRIPTEN__
++    MvlSchedWait(&waited, GetMaxTime(), false);
++    continue;
++#endif
+     if (nanos > 256) {
+       if (nanos < 10 * 1000) {
+ #ifdef HAVE_SCHED_YIELD
+@@ -6348,6 +6387,9 @@ static i32 Select(struct Machine *m,          //
+   struct timespec now, wait, remain, deadline = {0};
+   struct Fd *fd;
+   int (*poll_impl)(struct pollfd *, nfds_t, int);
++#ifdef __EMSCRIPTEN__
++  bool waited = false;
++#endif
+   if (timeoutp) {
+     deadline = AddTime(GetTime(), *timeoutp);
+   }
+@@ -6414,16 +6456,22 @@ static i32 Select(struct Machine *m,          //
+         hfds[0].events = ((FD_ISSET(fildes, &readfds) ? POLLIN : 0) |
+                           (FD_ISSET(fildes, &writefds) ? POLLOUT : 0) |
+                           (FD_ISSET(fildes, &exceptfds) ? POLLPRI : 0));
++#ifdef __EMSCRIPTEN__
++        switch (MvlPollFd(fd, hfds)) {
++#else
+         switch (poll_impl(hfds, 1, 0)) {
++#endif
+           case 0:
+             break;
+           case 1:
+-            if (FD_ISSET(fildes, &readfds) && (hfds[0].revents & POLLIN)) {
++            if (FD_ISSET(fildes, &readfds) &&
++                (hfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+               ++rc;
+               FD_SET(fildes, &readyreadfds);
+               FD_CLR(fildes, &readfds);
+             }
+-            if (FD_ISSET(fildes, &writefds) && (hfds[0].revents & POLLOUT)) {
++            if (FD_ISSET(fildes, &writefds) &&
++                (hfds[0].revents & (POLLOUT | POLLHUP | POLLERR))) {
+               ++rc;
+               FD_SET(fildes, &readywritefds);
+               FD_CLR(fildes, &writefds);
+@@ -6459,7 +6507,11 @@ static i32 Select(struct Machine *m,          //
+     } else {
+       wait = FromMilliseconds(kPollingMs);
+     }
++#ifdef __EMSCRIPTEN__
++    MvlSchedWait(&waited, timeoutp ? deadline : GetMaxTime(), false);
++#else
+     nanosleep(&wait, 0);
++#endif
+   }
+   if (sigmaskp_guest) {
+     m->sigmask = oldmask_guest;
+@@ -6592,6 +6644,9 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+   struct pollfd_linux *gfds;
+   struct timespec now, wait, remain;
+   int (*poll_impl)(struct pollfd *, nfds_t, int);
++#ifdef __EMSCRIPTEN__
++  bool waited = false;
++#endif
+   if (!ckd_mul(&gfdssize, nfds, sizeof(struct pollfd_linux)) &&
+       gfdssize <= 0x7ffff000) {
+     if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
+@@ -6637,7 +6692,11 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+             hfds[0].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
+                               ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
+                               ((ev & POLLPRI_LINUX) ? POLLPRI : 0));
++#ifdef __EMSCRIPTEN__
++            switch (MvlPollFd(fd, hfds)) {
++#else
+             switch (poll_impl(hfds, 1, 0)) {
++#endif
+               case 0:
+                 Write16(gfds[i].revents, 0);
+                 break;
+@@ -6696,26 +6755,10 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+           wait = remain;
+         }
+ #ifdef __EMSCRIPTEN__
+-        // Same hazard as SysFutexWait/SysNanosleep (both already fixed): a
+-        // real blocking nanosleep() here stalls the ONE real OS thread every
+-        // fiber shares. This loop is where it bites hardest, because what a
+-        // poll() is usually waiting FOR is another fiber — a forked child
+-        // writing to (and closing) the pipe the parent is polling. Sleeping
+-        // never lets that child run, and nanosleep is not a swap point, so
+-        // the loop just re-polls fds nothing can ever make ready: a genuine
+-        // cooperative deadlock, permanent when the timeout is infinite.
+-        // Yielding hands control to the child, which then makes the fd ready.
+-        //
+-        // Only skip the sleep when the yield actually happened. Alone in the
+-        // ring MvlSchedYieldOnce() is a no-op, and skipping the sleep anyway
+-        // would spin a core at 100% for the whole poll.
+-        //
+-        // Two fibers that are both stuck can still ping-pong here until the
+-        // deadline, burning CPU rather than blocking — noisier than a silent
+-        // wedge, but bounded by the deadline and no longer a deadlock.
+-        if (!(g_mvl_sched_active && MvlSchedYieldOnce()))
+-#endif
++        MvlSchedWait(&waited, deadline, false);
++#else
+         nanosleep(&wait, 0);
++#endif
+       }
+       if (rc != -1) {
+         CopyToUserWrite(m, fdsaddr, gfds, nfds * sizeof(*gfds));
+@@ -6847,6 +6890,9 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
+ }
+ 
+ static int SysKill(struct Machine *m, int pid, int sig) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcKill(m, pid, sig);
++#endif
+   return kill(pid, sig ? XlatSignal(sig) : 0);
+ }
+ 
+@@ -6856,7 +6902,9 @@ static bool IsValidThreadId(struct System *s, int tid) {
+ }
+ 
+ static int SysTkill(struct Machine *m, int tid, int sig) {
+-#if defined(HAVE_FORK) || defined(HAVE_THREADS)
++#ifdef __EMSCRIPTEN__
++  return MvlProcTkill(m, tid, sig);
++#elif defined(HAVE_FORK) || defined(HAVE_THREADS)
+   bool found;
+   int rc, err;
+   if (tid < 0)
+@@ -6946,7 +6994,7 @@ static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
+     return einval();
+   if (pid != m->system->pid)
+     return eperm();
+-#ifdef HAVE_THREADS
++#if defined(HAVE_THREADS) || defined(__EMSCRIPTEN__)
+   return SysTkill(m, tid, sig);
+ #else
+   if (tid != pid)
+@@ -6957,11 +7005,17 @@ static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
+ 
+ static int SysPause(struct Machine *m) {
+   int rc;
++#ifdef __EMSCRIPTEN__
++  return SigsuspendPolyfill(m, m->sigmask);
++#endif
+   NORESTART(rc, pause());
+   return rc;
+ }
+ 
+ static int SysSetsid(struct Machine *m) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcSetpgid(m, 0, 0) ? -1 : MvlProcPid(m);
++#endif
+   return setsid();
+ }
+ 
+@@ -6970,6 +7024,9 @@ static i32 SysGetsid(struct Machine *m, i32 pid) {
+ }
+ 
+ static int SysGetpid(struct Machine *m) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcPid(m);
++#endif
+   return m->system->pid;
+ }
+ 
+@@ -6978,6 +7035,9 @@ static int SysGettid(struct Machine *m) {
+ }
+ 
+ static int SysGetppid(struct Machine *m) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcPpid(m);
++#endif
+   return getppid();
+ }
+ 
+@@ -7204,15 +7264,21 @@ static int SysSetgid(struct Machine *m, int gid) {
+ }
+ 
+ static int SysGetpgid(struct Machine *m, int pid) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcGetpgid(m, pid);
++#endif
+   return getpgid(pid);
+ }
+ 
+ static int SysGetpgrp(struct Machine *m) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcGetpgid(m, 0);
++#endif
+   return getpgid(0);
+ }
+ 
+ static int SysAlarm(struct Machine *m, unsigned seconds) {
+-#ifdef HAVE_ITIMER_LIMIT
++#if defined(HAVE_ITIMER_LIMIT) || defined(__EMSCRIPTEN__)
+   struct itimerval neu, old;
+   memset(&neu, 0, sizeof(neu));
+   neu.it_value.tv_sec = seconds;
+@@ -7228,6 +7294,9 @@ static int SysAlarm(struct Machine *m, unsigned seconds) {
+ }
+ 
+ static int SysSetpgid(struct Machine *m, int pid, int gid) {
++#ifdef __EMSCRIPTEN__
++  return MvlProcSetpgid(m, pid, gid);
++#endif
+   return setpgid(pid, gid);
+ }
+ 
+diff --git a/blink/syscall.h b/blink/syscall.h
+index dbe72ad..55e531a 100644
+--- a/blink/syscall.h
++++ b/blink/syscall.h
+@@ -59,6 +59,7 @@ void OpSyscall(P);
+ void SysCloseExec(struct System *);
+ #ifdef __EMSCRIPTEN__
+ void EmCloseAllFds(struct System *);
++void EmCloseFd(struct Fd *);
+ #endif
+ int SysClose(struct Machine *, i32);
+ int SysCloseRange(struct Machine *, u32, u32, u32);

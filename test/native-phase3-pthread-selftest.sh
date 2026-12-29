@@ -37,7 +37,7 @@ clang -g -O0 -arch x86_64 -D_XOPEN_SOURCE=600 -D_DARWIN_C_SOURCE \
   -ffunction-sections -fdata-sections -Wl,-dead_strip \
   -Wno-deprecated-declarations -Wno-\#warnings \
   $(ls blink/*.c | grep -vE 'blinkenlights|cga\.c|mda\.c|panel\.c|ppc\.c|xnu\.c|jit\.c|jitflush\.c|magikarp|ancillary|sysinfo|statfs|cpucount|mkfifo|devfs|procfs|pty|ioctl|realpath|seekdir|memccpy|mkfifoat|wcwidth|vasprintf|oneoff') \
-  "$DIR/blink/stubs.c" "$DIR/blink/mvl_sched.c" "$DIR/blink/mvl_dispatch.c" \
+  "$DIR/blink/stubs.c" "$DIR/blink/mvl_sched.c" "$DIR/blink/mvl_dispatch.c" "$DIR/blink/mvl_proc.c" \
   "$DIR/blink/mvl_sched_phase2_test.c" "$DIR/blink/native-debug/native-stubs.c" \
   -I. -I"$DIR/blink" -I"$DIR/blink/native-debug" \
   -o "$OUT/blink"

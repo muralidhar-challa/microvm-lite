@@ -14,17 +14,18 @@
 > | 3 — `CLONE_THREAD` / guest pthreads | DONE |
 > | 4 — fork/vfork background jobs | DONE; its memory-isolation gap closed by real `fork()` ([REAL-FORK.md](REAL-FORK.md)) |
 > | 5 — wire the JS contract (`done:false` + pid) | NOT STARTED — blocked only on the `em_http_fetch` issue-then-poll conversion |
-> | 6 — `kill` | NOT STARTED |
+> | 6 — `kill` | DONE (December 2026): signals between processes, `vm.stop()`, memory of ended fibers freed. See `blink/mvl_proc.h` and `blink/mvl_dispatch.h` |
 >
 > **The title is now half-wrong.** Fork-style children no longer share
 > memory — they get a private `System` each. Literal shared memory survives
 > only for `CLONE_VM` thread-style spawns (guest `pthread_create`, musl's
 > `posix_spawn`), which is correct for those.
 >
-> **Open, tracked elsewhere in this doc:** fd lifetime across forks — an
-> indefinite `poll()` on two orphaned pipe fds (Phase 4 follow-up), and a
-> guest-side hang when one shell backgrounds two jobs and `wait`s on both
-> ([CHILD-PID-COLLISION-BUG.md](CHILD-PID-COLLISION-BUG.md)).
+> **Changed since (December 2026).** Nothing spins any more: a fiber that waits
+> calls `MvlSchedWait`, and once all of them wait the process sleeps. Each
+> process has its own fd table and children, so `g_mvl_canonical_fds`,
+> `MvlSchedSetNestedFds` and `g_em_children` below are gone. The two hangs that
+> were open here, orphaned pipe fds and two jobs with one `wait`, are fixed.
 
 ## Problem
 

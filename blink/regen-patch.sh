@@ -1,21 +1,19 @@
 #!/usr/bin/env bash
 # Regenerate one patch from the CURRENT edited state of blink-src.
 #
-#   bash blink/regen-patch.sh blink-wasm        # or: pipe-semantics
+#   bash blink/regen-patch.sh processes        # any name in patches/series
 #
 # WHY THIS EXISTS: build.sh resets blink-src and re-applies the patches on every
 # run, so direct edits to blink-src/blink/* are LOST on the next build unless
-# captured in a patch first. The edits go into the patch named here; the other
-# one is left as it is.
+# captured in a patch first. The edits go into the patch named here; the others
+# are left as they are.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 P="$DIR/blink/patches"
-NAME="${1:?name of the patch: blink-wasm or pipe-semantics}"
-case "$NAME" in
-  blink-wasm) OTHER=pipe-semantics ;;
-  pipe-semantics) OTHER=blink-wasm ;;
-  *) echo "no such patch: $NAME" >&2; exit 1 ;;
-esac
+NAME="${1:?name of the patch, one of: $(tr '\n' ' ' < "$P/series")}"
+grep -qx "$NAME" "$P/series" || { echo "no such patch: $NAME" >&2; exit 1; }
+BEFORE="$(awk -v n="$NAME" '$0 == n { exit } { print }' "$P/series")"
+AFTER="$(awk -v n="$NAME" 'f { r = $0 "\n" r } $0 == n { f = 1 } END { printf "%s", r }' "$P/series")"   # last one first
 cd "$DIR/blink-src"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -23,14 +21,10 @@ trap 'rm -rf "$TMP"' EXIT
 git worktree add -q --detach "$TMP/w" HEAD
 (
   cd "$TMP/w"
-  if [ "$NAME" = pipe-semantics ]; then   # made on top of blink-wasm
-    git apply "$P/$OTHER.patch"
-    git add -A
-  fi
+  for p in $BEFORE; do git apply "$P/$p.patch"; done
+  git add -A
   cp "$DIR"/blink-src/blink/*.[ch] blink/
-  if [ "$NAME" = blink-wasm ]; then
-    git apply -R "$P/$OTHER.patch"
-  fi
+  for p in $AFTER; do git apply -R "$P/$p.patch"; done
   git diff -- blink
 ) > "$TMP/new.patch"
 git worktree remove --force "$TMP/w"

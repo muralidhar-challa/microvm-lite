@@ -3,7 +3,7 @@
 // Speaks the EXACT v86-host worker message protocol so a host app can
 // swap the v86 backend for blink with no code changes:
 //   main → worker:  init | run | execute | write_file | read_file |
-//                   save_state | proxy_response | serial_send
+//                   save_state | proxy_response | serial_send | stop
 //   worker → main:  ready | result | error | proxy_request | fs_dirty |
 //                   serial_output
 //
@@ -11,11 +11,13 @@
 // model and M3 HTTP bridge. One architectural difference from v86 the contract
 // must absorb: v86 runs the guest CONTINUOUSLY while JS watches the serial
 // console, so a slow command can be Ctrl+C-backgrounded (done:false + a live
-// pid). blink runs each command to completion inside a single Asyncify call —
-// there is no preemption point — so `execute` (vm.run) always returns
-// done:true. We still populate output_file and the real guest pid so the
-// {done, output_file, pid, output} shape is faithful and kill-by-pid degrades
-// gracefully (nothing is ever left running).
+// pid). Here one command runs at a time and `execute` (vm.run) returns when it
+// is over, so it always returns done:true. The guest lets this worker's event
+// loop run a few times a second, which is what makes `stop` and the per-command
+// time limit work: the command ends as if killed, what it printed so far is
+// returned, and the filesystem stays as it is. We still populate output_file
+// and the real guest pid so the {done, output_file, pid, output} shape is
+// faithful.
 
 self.onerror = function (e) {
   self.postMessage({ type: "dbg", text: "UNCAUGHT: " + e.message + " @ " + e.filename + ":" + e.lineno });
@@ -328,16 +330,41 @@ function isFatalExecError(e) {
   if (e && e.name === "RuntimeError") return true;
   return /memory access out of bounds|unreachable|table index is out of bounds|Aborted\(/.test(String(e && e.message || e));
 }
-function runExecQueued(argv) {
-  var run = function () {
+// A `timeoutMs` counts from when the command starts, not from when it was
+// queued. A command that is still running by then is stopped.
+function runExecQueued(argv, timeoutMs) {
+  var run = async function () {
     if (_moduleFatal) {
       return { output: "", error: "[vm fatal] " + _moduleFatal + " — guest module dead, VM restarting; retry the command", exitCode: null };
     }
-    return runExec(argv);
+    _stopNote = null;
+    var timer = timeoutMs > 0 ? setTimeout(function () {
+      stopGuest("stopped: it ran longer than " + Math.round(timeoutMs / 1000) + "s");
+    }, timeoutMs) : 0;
+    try {
+      var r = await runExec(argv);
+      r.stopped = _stopNote;
+      return r;
+    } finally { clearTimeout(timer); }
   };
   var p = _execChain.then(run, run);
   _execChain = p.then(function () {}, function () {});
   return p;
+}
+
+// Ends the running command, if there is one. A guest that waits for an HTTP
+// answer can't look up from that, so it's given one.
+var _stopNote = null;
+function stopGuest(note) {
+  if (!_execBusy) return false;
+  _stopNote = note;
+  Module._em_stop();
+  Object.keys(_proxyWaiters).forEach(function (id) {
+    var w = _proxyWaiters[id];
+    delete _proxyWaiters[id];
+    w({ status: 499, body: "" });
+  });
+  return true;
 }
 
 function randHex() { return Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0"); }
@@ -359,15 +386,29 @@ function applyApplets(binBytes, appletList) {
   appletList.forEach(function (a) { try { FS.writeFile("/bin/" + a, binBytes, { mode: 0o755 }); } catch (e) {} });
 }
 
+// A file that doesn't arrive is a tool the guest won't have for the rest of the
+// session, so a dropped connection or a server hiccup gets another try.
+function fetchFile(url, tries) {
+  return fetch(BASE + "/" + url).then(function (r) {
+    if (!r.ok) {
+      var e = new Error("HTTP " + r.status + " for " + url);
+      e.final = r.status < 500 && r.status !== 429;
+      throw e;
+    }
+    return r.arrayBuffer();
+  }).catch(function (e) {
+    if (e.final || tries <= 1) throw e;
+    return new Promise(function (r) { setTimeout(r, 2000 / tries); })
+      .then(function () { return fetchFile(url, tries - 1); });
+  });
+}
+
 // Stage one bundle file into MEMFS: fetch BASE/url → write to dest (mkdir -p its
 // dir), applying applet symlinks if flagged.
 //   f.applets: true → use the global manifest.applets list (backward compat)
 //   f.applets: ["sh","hush"] → create only those applets from this binary
 function stageFile(f) {
-  return fetch(BASE + "/" + f.url).then(function (r) {
-    if (!r.ok) throw new Error("HTTP " + r.status + " for " + f.url);
-    return r.arrayBuffer();
-  }).then(function (buf) {
+  return fetchFile(f.url, 3).then(function (buf) {
     var slash = f.dest.lastIndexOf("/");
     if (slash > 0) mkdirpDeep(f.dest.slice(0, slash));
     var bytes = new Uint8Array(buf);
@@ -436,9 +477,11 @@ async function ensureBundlesFor(cmd) {
 // preserved via __rc. cwd restore uses the `read` builtin (not `$(cat …)`)
 // to avoid a subshell+fork per call under the vfork model. /tmp is MEMFS, so
 // session state resets on VM restart — the [ -f ] guards make that graceful.
-async function runShellCapture(cmd, capFile, pidFile, session) {
+async function runShellCapture(cmd, capFile, pidFile, session, timeoutMs) {
+  // stdin has to be opened by the guest too, or programs that read it are told
+  // it isn't there instead of that it's empty.
   var script = (pidFile ? "echo $$ > " + pidFile + "; " : "")
-    + "exec > " + capFile + " 2>&1; ";
+    + "exec < /dev/null > " + capFile + " 2>&1; ";
   if (session) {
     var sid = String(session).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || "default";
     var wd = "/tmp/session_" + sid, sess = "/tmp/.sess_" + sid;
@@ -455,29 +498,30 @@ async function runShellCapture(cmd, capFile, pidFile, session) {
   } else {
     script += "cd " + HOME + " 2>/dev/null; " + cmd;
   }
-  return runExecQueued(["/bin/sh", "-c", script]);
+  return runExecQueued(["/bin/sh", "-c", script], timeoutMs);
 }
 
 // ── vm.execute (worker msg "run"): simple string capture ─────────────────────
-async function doRun(cmd) {
+async function doRun(cmd, timeoutMs) {
   await ensureBundlesFor(cmd);
   var cap = "/tmp/.run-" + randHex();
-  await runShellCapture(cmd, cap);
+  var r = await runShellCapture(cmd, cap, null, null, timeoutMs);
   var out = "";
   try { out = new TextDecoder().decode(FS.readFile(cap)); } catch (e) {}
   try { FS.unlink(cap); } catch (e) {}
-  return out.replace(/\s+$/, "");
+  out = out.replace(/\s+$/, "");
+  return r.stopped ? (out ? out + "\n" : "") + "[" + r.stopped + "]" : out;
 }
 
 // ── vm.run (worker msg "execute"): file-capture + pid, {done,output_file,pid} ─
 // Mirrors the v86 host's executeCmd on-disk contract (/tmp/out-<hex>.txt,
 // /tmp/pid-<hex>.txt) so the app's window.vm.run pid-readback path is byte-for-
 // byte compatible. Run-to-completion → always done:true (see file header).
-async function doExecute(cmd, session) {
+async function doExecute(cmd, session, timeoutMs) {
   await ensureBundlesFor(cmd);
   var hex = randHex();
   var outFile = "/tmp/out-" + hex + ".txt", pidFile = "/tmp/pid-" + hex + ".txt";
-  var r = await runShellCapture(cmd, outFile, pidFile, session);
+  var r = await runShellCapture(cmd, outFile, pidFile, session, timeoutMs);
   _fsDirty = true;
   var output = "(no output)", pid = null;
   try {
@@ -495,6 +539,7 @@ async function doExecute(cmd, session) {
     output = "[vm error: could not read command output: " + why + "]";
   }
   if (r && r.error) output = "[vm error: " + r.error + "]" + (output === "(no output)" ? "" : "\n" + output);
+  if (r && r.stopped) output = (output === "(no output)" ? "" : output + "\n") + "[" + r.stopped + "]";
   try { pid = parseInt(new TextDecoder().decode(FS.readFile(pidFile)).trim()) || null; } catch (e) {}
   return { done: true, output_file: outFile, pid: pid, output: output };
 }
@@ -609,15 +654,23 @@ self.onmessage = async function (ev) {
 
   if (msg.type === "run") {
     await moduleReadyPromise;
-    try { self.postMessage({ type: "result", id: msg.id, value: await doRun(msg.cmd) }); }
+    try { self.postMessage({ type: "result", id: msg.id, value: await doRun(msg.cmd, msg.timeout) }); }
     catch (err) { self.postMessage({ type: "error", id: msg.id, message: errText(err) }); }
     return;
   }
 
   if (msg.type === "execute") {
     await moduleReadyPromise;
-    try { self.postMessage({ type: "result", id: msg.id, value: await doExecute(msg.cmd, msg.session) }); }
+    try { self.postMessage({ type: "result", id: msg.id, value: await doExecute(msg.cmd, msg.session, msg.timeout) }); }
     catch (err) { self.postMessage({ type: "result", id: msg.id, value: { done: false, output_file: null, pid: null, output: "error: " + errText(err) } }); }
+    return;
+  }
+
+  // Answers once the command is really over.
+  if (msg.type === "stop") {
+    var running = stopGuest("stopped");
+    if (running) await _execChain;
+    self.postMessage({ type: "result", id: msg.id, value: running });
     return;
   }
 

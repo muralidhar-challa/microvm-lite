@@ -6,7 +6,7 @@ tracked separately: a child-pid collision that this model's
 one-fresh-`System`-per-fork made reachable — fixed, see
 [CHILD-PID-COLLISION-BUG.md](CHILD-PID-COLLISION-BUG.md) — and an open
 fd-lifetime-across-forks investigation (an indefinite `poll()` on orphaned
-pipe fds), noted under Phase 4's follow-up in
+pipe fds), fixed since, see the top of
 [SCHEDULER-DESIGN.md](SCHEDULER-DESIGN.md).
 
 Successor to SCHEDULER-DESIGN.md's Phase 4. That phase deliberately shipped
@@ -197,6 +197,10 @@ shared instead of copied:
    the entry has real backing to alias (`PAGE_HOST`); bare anonymous
    reservations stay untagged, since `HandlePageFault` preserves flags on
    materialize and a tagged child-owned page would leak at teardown.
+
+   *(Changed since: a child can outlive its parent, so the parent can't own the
+   shared pages. `PAGE_NOOWN` is gone, the users of each page are counted
+   instead, and the last one frees it. See `MvlPageHold`.)*
 
 Per-fork cost measured: **2098 pages walked, 44 shared, 8 pages
 byte-copied (32 KB)** — the rest are dash's stack-region reservations,

@@ -44,7 +44,8 @@ src/vm-host.d.ts     typed startVM/preloadVM surface for TS integrators
 src/vm-terminal.js   drop-in xterm.js front end for window.vm (attachTerminal)
 blink/               build.sh, config.h, stubs.c, patches/, toybox.config
 blink/mvl_sched.*    cooperative fiber scheduler (see SCHEDULER-DESIGN.md)
-blink/mvl_dispatch.* spawn/context-swap/fd-list machinery for scheduled jobs
+blink/mvl_dispatch.* who runs next, and waiting until something happens
+blink/mvl_proc.*     pipes, exit statuses, signals and alarms between programs
 dist/build-dist.sh   assembles dist/ + a hashed, bundle-based manifest.json
 dist/console.html    an interactive terminal against the packaged dist
 test/                playwright + bun specs; test/debug/ holds ad-hoc repros
@@ -85,6 +86,7 @@ cd . && python3 -m http.server 8080
 | `vm.writeFile(path, data, {mode}?)` | push a file; `mode: 0o755` installs an executable |
 | `vm.readFile(path)` / `vm.readFileRaw(path)` | read text / bytes |
 | `vm.loadBundle(name)` | stage a named manifest bundle on demand |
+| `vm.stop(graceMs?)` → boolean | end the running command; its own call returns what it printed so far |
 | `vm.resetToFresh()` | wipe the snapshot and reboot |
 | `vm.ready()` / `vm.isReady` | boot readiness |
 | `vm._stat()` | diagnostic: wasm heap size + `/tmp` residue |
@@ -100,12 +102,14 @@ legitimately run for minutes.
 > shell without a live shell process. `/tmp` is included in the snapshot, so
 > sessions survive a reboot. Omit it for a stateless call cd'd to `HOME`.
 
-> **Backgrounding note:** blink runs each command to completion in one Asyncify
-> call, so `vm.run` always returns `done:true` (no `vm.kill`). A truly hung
-> command blocks the worker until it exits — reload to recover. A guest module
-> *crash* is different: the worker latches it and the host auto-restarts the VM
-> (up to 3 times in 60 s), failing the in-flight call with a `[vm fatal]`
-> message rather than wedging.
+> **Stopping and time limits.** A command that runs longer than its `timeout`
+> is ended as if killed, and so is one you call `vm.stop()` on. The call returns
+> what it had printed, plus a line that says so, and every file it wrote is
+> kept. The guest looks up four times a second, so this works for programs that
+> only compute, too. If the worker doesn't react at all it's restarted from the
+> last snapshot, like after a guest module *crash* (up to 3 times in 60 s).
+> `vm.run` returns when the command is over, so it always says `done:true`, and
+> a job it left in the background ends with it.
 
 ## Manifest & asset loading
 
@@ -239,20 +243,12 @@ exactly the class of bug this codebase keeps hitting.
 
 ## Known limitations
 
-- **Concurrency exists, but isn't exposed yet.** There *is* a cooperative
-  fiber scheduler (Emscripten Fibers, preemption via an instruction-count
-  checkpoint), guest `pthread_create` works, and `fork()` gives each child a
-  private address space. What's not wired is the host-facing contract:
-  `vm.run` still always returns `done:true`, and there's no `vm.kill`. See
-  [SCHEDULER-DESIGN.md](SCHEDULER-DESIGN.md) (Phases 5–6).
-- **`&` backgrounding is partially working.** A single background job followed
-  by `wait` is verified; one shell backgrounding *two* jobs and `wait`ing on
-  both hangs (see [CHILD-PID-COLLISION-BUG.md](CHILD-PID-COLLISION-BUG.md)).
-  Sequential commands, pipelines, and subprocess capture are the well-trodden
-  paths.
+- **One command at a time.** Inside a command, programs run at the same time as
+  far as they can tell: jobs, pipelines, `wait`, signals, `timeout` and
+  `pthread_create` work. But nothing outlives the command it was started from,
+  and `vm.run` can't leave one running (`done:false`).
+- **No named pipes, and no job control.** `mkfifo` fails, and `SIGSTOP` and
+  friends do nothing.
 - **Host executions serialize.** All guest work runs through one promise chain
   in the worker, so a slow command blocks later ones until it finishes. This is
   a deliberate stopgap that Phase 5 retires.
-- **fd lifetime across forks.** An open investigation: some pipe fds outlive
-  their owner and leave a reader polling indefinitely. Long-lived sessions that
-  fork heavily are the exposure.

@@ -200,10 +200,10 @@ function _call(msg, transfer, timeoutMs = DEFAULT_CALL_TIMEOUT_MS) {
     const timer = timeoutMs > 0 ? setTimeout(() => {
       if (!_pending.delete(id)) return;
       reject(new Error(`VM call timed out after ${timeoutMs}ms (type: ${String(msg.type)})`));
-      // A guest-exec call that blew its deadline is not merely slow — blink
-      // runs each command to completion inside a single Asyncify call and
-      // cannot be interrupted, so the worker is still inside that command and
-      // every later call would queue behind it indefinitely. Until now the
+      // The worker stops a command that outlives its time limit, and answers
+      // with what it had printed. This deadline is a while after that one, so
+      // getting here means the worker itself is stuck, and every later call
+      // would queue behind this one indefinitely. Until this existed the
       // only exit was a human noticing and reloading the page (or the model
       // calling reset_vm_state), which is why a hung sub-agent read as "the
       // whole VM died". Treat it like the crash it functionally is.
@@ -218,7 +218,7 @@ function _call(msg, transfer, timeoutMs = DEFAULT_CALL_TIMEOUT_MS) {
         // (fs_dirty is gated on !_execBusy), and a hang never goes idle — so
         // anything the hung command wrote is lost with it.
         _restartWorker(
-          `guest exec exceeded ${timeoutMs}ms and cannot be interrupted — restarting worker`,
+          `guest exec exceeded ${timeoutMs}ms and could not be stopped — restarting worker`,
           "VM hung and is restarting — retry the command. Work done by the hung command was not saved.",
         );
       }
@@ -348,6 +348,14 @@ async function _doStartVM() {
     loadBundle: (name) => _call({ type: "load_bundle", name }),
     // Diagnostic: wasm heap size + /tmp residue for long-session monitoring.
     _stat: () => _call({ type: "stat" }),
+    // End the running command, keeping everything it wrote. Its own call
+    // resolves with the output so far. Resolves to false if nothing was running.
+    // If the worker doesn't react, it's restarted.
+    stop: (graceMs = 5000) => _call({ type: "stop" }, undefined, graceMs).catch((e) => {
+      _restartWorker("the running command could not be stopped — restarting worker",
+        "VM hung and is restarting — retry the command. Work done by the hung command was not saved.");
+      throw e;
+    }),
     resetToFresh: async () => {
       await idbDelete("snapshot").catch(() => {});
       if (_worker) _worker.terminate();

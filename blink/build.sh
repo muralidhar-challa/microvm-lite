@@ -40,11 +40,19 @@ fi
 # pipe-semantics.patch: pipes are temp files here, so lseek() worked on them and
 # fstat() called them regular files. Programs that probe for a pipe (tail) then
 # read nothing. With it, lseek() fails with ESPIPE and fstat() reports a FIFO.
+#
+# processes.patch: what a kernel does between processes. Waiting really waits
+# (it used to give up after a number of tries, and a reader that gave up saw
+# the end of the file), signals reach other processes, a pipe without a reader
+# ends its writer, each process has its own file table and its own children,
+# and the host can stop a command. The code is in mvl_proc.c and mvl_dispatch.c.
+#
+# patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"
 git cat-file -e "$BLINK_COMMIT^{commit}" 2>/dev/null || git fetch -q origin
 git checkout -q -f --detach "$BLINK_COMMIT"
-for p in blink-wasm pipe-semantics; do
+for p in $(cat "$BLINK_DIR/patches/series"); do
   git apply "$BLINK_DIR/patches/$p.patch"
 done
 
@@ -59,9 +67,8 @@ cp "$BLINK_DIR/shell.html" "$SRC_DIR/blink/blink-shell.html"
 # round-robin scheduler (Phase 3) — a guest program's pthread_create() now
 # gets genuine preemptive, shared-memory concurrency (SysSpawn/SysExit/
 # SysFutexWait in blink-wasm.patch's syscall.c route through it; Actor()'s
-# per-instruction loop in machine.c calls MvlSchedMaybeYield). This one IS
-# on the production command path the moment a guest calls pthread_create —
-# near-zero cost otherwise (a single global bool check per instruction).
+# loop in machine.c calls MvlSchedTick every few thousand instructions).
+# mvl_proc.c: pipes, exit statuses, signals, process groups and alarms.
 # ── 4. Build blink.js + blink.wasm ───────────────────────────────────────────
 echo "[4/6] Building blink WASM..."
 mkdir -p "$OUT_DIR"
@@ -74,6 +81,7 @@ emcc \
   "$BLINK_DIR/mvl_sched.c" \
   "$BLINK_DIR/mvl_sched_phase2_test.c" \
   "$BLINK_DIR/mvl_dispatch.c" \
+  "$BLINK_DIR/mvl_proc.c" \
   -I. -I"$BLINK_DIR" \
   -o "$OUT_DIR/blink.js" \
   -DNDEBUG \
@@ -83,7 +91,7 @@ emcc \
   -O2 \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s EXPORTED_RUNTIME_METHODS='["callMain","ccall","FS","TTY","ENV","HEAPU32","stringToNewUTF8","UTF8ToString"]' \
-  -s EXPORTED_FUNCTIONS='["_main","_malloc","_free","_em_reset_getopt","_em_reset_children","_em_main","_em_last_exit","_em_fiber_selftest","_em_fiber_selftest_log","_em_sched_phase2_test"]' \
+  -s EXPORTED_FUNCTIONS='["_main","_malloc","_free","_em_reset_getopt","_em_reset_children","_em_main","_em_last_exit","_em_stop","_em_fiber_selftest","_em_fiber_selftest_log","_em_sched_phase2_test"]' \
   -s INVOKE_RUN=0 -s EXIT_RUNTIME=0 -s FORCE_FILESYSTEM=1 \
   -s ASYNCIFY -s ASYNCIFY_IMPORTS='["emscripten_sleep","__asyncjs__em_http_fetch"]' \
   -s STACK_SIZE=33554432 \
