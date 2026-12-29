@@ -230,6 +230,11 @@ self.Module = {
     var ops = { get_char: function () { return null; }, put_char: function () {}, flush: function () {}, fsync: function () {}, poll: function () { return 0; } };
     TTY.register(FS.makedev(5, 0), ops);
     TTY.register(FS.makedev(6, 0), ops);
+    FS.registerDevice(FS.makedev(1, 5), {
+      read: function (s, buf, off, len) { buf.fill(0, off, off + len); return len; },
+      write: function (s, buf, off, len) { return len; },
+    });
+    FS.mkdev("/dev/zero", 0o666, FS.makedev(1, 5));
   }],
   postRun: [function () {
     // Restore a prior FS snapshot (if init supplied one) before signalling ready.
@@ -381,9 +386,13 @@ function mkdirpDeep(dir) {
   }, "");
 }
 
-function applyApplets(binBytes, appletList) {
+function applyApplets(dest, appletList) {
   if (!appletList || !appletList.length) return;
-  appletList.forEach(function (a) { try { FS.writeFile("/bin/" + a, binBytes, { mode: 0o755 }); } catch (e) {} });
+  // Links, not copies: a hundred names for a 1 MB program would be 100 MB.
+  appletList.forEach(function (a) {
+    try { FS.unlink("/bin/" + a); } catch (e) {}
+    try { FS.symlink(dest, "/bin/" + a); } catch (e) {}
+  });
 }
 
 // A file that doesn't arrive is a tool the guest won't have for the rest of the
@@ -414,9 +423,9 @@ function stageFile(f) {
     var bytes = new Uint8Array(buf);
     FS.writeFile(f.dest, bytes, { mode: octalMode(f.mode) });
     if (f.applets === true) {
-      applyApplets(bytes, (MANIFEST && MANIFEST.applets) || APPLETS);
+      applyApplets(f.dest, (MANIFEST && MANIFEST.applets) || APPLETS);
     } else if (Array.isArray(f.applets)) {
-      applyApplets(bytes, f.applets);
+      applyApplets(f.dest, f.applets);
     }
   });
 }
@@ -509,7 +518,7 @@ async function doRun(cmd, timeoutMs) {
   var out = "";
   try { out = new TextDecoder().decode(FS.readFile(cap)); } catch (e) {}
   try { FS.unlink(cap); } catch (e) {}
-  out = out.replace(/\s+$/, "");
+  out = (r.output + out).replace(/\s+$/, "");
   return r.stopped ? (out ? out + "\n" : "") + "[" + r.stopped + "]" : out;
 }
 
@@ -538,6 +547,9 @@ async function doExecute(cmd, session, timeoutMs) {
     var why = (e && (e.message || e.code || (e.errno != null ? "errno " + e.errno : ""))) || String(e);
     output = "[vm error: could not read command output: " + why + "]";
   }
+  // What the shell says before it opens the capture file, which is mostly that
+  // it doesn't understand the command. Without this that looked like success.
+  if (r && r.output.trim()) output = r.output.trim() + (output === "(no output)" ? "" : "\n" + output);
   if (r && r.error) output = "[vm error: " + r.error + "]" + (output === "(no output)" ? "" : "\n" + output);
   if (r && r.stopped) output = (output === "(no output)" ? "" : output + "\n") + "[" + r.stopped + "]";
   try { pid = parseInt(new TextDecoder().decode(FS.readFile(pidFile)).trim()) || null; } catch (e) {}

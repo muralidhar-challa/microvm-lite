@@ -61,26 +61,18 @@ int MvlSchedSpawnThread(struct Machine *m2);
 // round-robin ring. Never returns to the caller — swaps away immediately.
 _Noreturn void MvlSchedThreadExitAndYield(void);
 
-// Real fork/vfork-backed background jobs (SCHEDULER-DESIGN.md, Phase 4):
-// like MvlSchedSpawnThread, but the fiber's entry point is CALLER-supplied
-// instead of hardcoded. Fork()'s __EMSCRIPTEN__ path (syscall.c) uses this
-// because completing a fork child needs syscall.c-private bookkeeping
-// (MvlProcExited) this module deliberately doesn't know
-// about — unlike a spawned thread, which is reaped via ctid/futex, a
-// fork-style child is reaped via wait4(). `entry` receives `m2` directly
-// (NOT the internal MvlThread wrapper other fibers are launched with — this
-// module handles that unwrap internally) and must eventually call
-// MvlSchedThreadExitAndYield() itself once done (same contract the
-// hardcoded thread entry point follows internally).
-//
-// `fds_list` is the fd table of a child that still shares its parent's System
-// (posix_spawn). Tables live on the System, so the scheduler puts the child's
-// in place whenever the child runs, and the parent's back when it doesn't. A
-// child from a real fork() has its own System, and needs none of that.
-int MvlSchedSpawnOwnSystem(struct Machine *m2, void (*entry)(struct Machine *m));
+// A forked process, which runs EmForkChildEntry (syscall.c). Unlike a thread,
+// it's reaped with wait4().
+int MvlSchedSpawnOwnSystem(struct Machine *m2);
 
-int MvlSchedSpawnWithEntry(struct Machine *m2, void (*entry)(struct Machine *m),
-                           struct Dll *fds_list);
+// The same for a posix_spawn child, which still shares its parent's System
+// until it execs. Fd tables live on the System, so the scheduler puts the
+// child's, `fds_list`, in place whenever the child runs, and the parent's back
+// when it doesn't.
+int MvlSchedSpawnBorrower(struct Machine *m2, struct Dll *fds_list);
+
+// Ends with MvlSchedThreadExitAndYield().
+void EmForkChildEntry(struct Machine *m);
 
 // Calls `visit` with the machine each fiber is running right now (for an
 // exec'd posix_spawn child that's the nested one), and whether the fiber is a

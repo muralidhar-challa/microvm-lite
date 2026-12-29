@@ -1,0 +1,390 @@
+diff --git a/blink/blink.c b/blink/blink.c
+index 8e8f296..0e36e1f 100644
+--- a/blink/blink.c
++++ b/blink/blink.c
+@@ -270,6 +270,12 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
+     for (i = 0; i < 10; ++i) {
+       AddStdFd(&m->system->fds, i);
+     }
++#else
++    // The host page opens these three before each command. A program that isn't
++    // told about them can't even say what went wrong.
++    for (i = 0; i < 3; ++i) {
++      AddStdFd(&m->system->fds, i);
++    }
+ #endif
+     ProgramLimit(m->system, RLIMIT_NOFILE, RLIMIT_NOFILE_LINUX);
+   } else {
+diff --git a/blink/machine.c b/blink/machine.c
+index c04a399..eb577d7 100644
+--- a/blink/machine.c
++++ b/blink/machine.c
+@@ -2434,6 +2434,115 @@ void ExecuteInstruction(struct Machine *m) {
+ #endif
+ }
+ 
++#ifdef __EMSCRIPTEN__
++struct MvlInsn {
++  u64 key;           // address and codeid, or 0 if there's nothing here
++  u64 rde;           //
++  i64 disp;          //
++  u64 uimm0;         //
++  nexgen32e_f func;  // what executes it
++  unsigned length;   //
++};
++
++// Decoded instructions of all programs. Only one runs at a time.
++static struct MvlInsn g_insns[32768];
++static unsigned g_codeid;
++
++static inline struct MvlInsn *GetInsnSlot(u64 key) {
++  // The upper bits keep the programs of a pipeline out of each other's way.
++  return g_insns +
++         ((key ^ (key >> 15) ^ (key >> 41)) & (ARRAYLEN(g_insns) - 1));
++}
++
++static bool ForgetInstructions(struct Machine *m, bool is_thread, void *arg) {
++  m->opcache->codeid = 0;
++  return false;
++}
++
++// A codeid stands for one state of a program's code. Whenever that may have
++// changed it gets another one, so nothing ever has to be cleared.
++static inline void SetCodeid(struct Machine *m) {
++  if (!m->opcache->codeid) {
++    if (++g_codeid == 1 << 16) {
++      g_codeid = 1;
++      memset(g_insns, 0, sizeof(g_insns));
++      MvlSchedForEach(ForgetInstructions, 0);
++    }
++    m->opcache->codeid = (u64)g_codeid << 48;
++  }
++}
++
++// Decodes the instruction at PC, and remembers it if it can't change behind our
++// back, which is when its page isn't writable.
++static dontinline struct MvlInsn *DecodeAt(struct Machine *m, u64 pc) {
++  static struct MvlInsn scratch;
++  struct MvlInsn *e = &scratch;
++  LoadInstruction(m, pc);
++  SetCodeid(m);
++  if (pc < (u64)1 << 48 &&
++      !((FindPageTableEntry(m, pc & -4096) |
++         FindPageTableEntry(m, (pc + m->xedd->length - 1) & -4096)) &
++        PAGE_RW)) {
++    e = GetInsnSlot(m->opcache->codeid | pc);
++    e->key = m->opcache->codeid | pc;
++  }
++  e->rde = m->xedd->op.rde;
++  e->disp = m->xedd->op.disp;
++  e->uimm0 = m->xedd->op.uimm0;
++  e->func = GetOpForRde(e->rde);
++  e->length = Oplength(e->rde);
++  return e;
++}
++
++// Executes up to `*n` instructions, and leaves early when something wants
++// attention, or for a system call, which it returns. Most of all time is spent
++// in here. Asyncify makes functions that can pause several times slower, and
++// only system calls can, so they're left to the caller.
++static dontinline struct MvlInsn *RunInstructions(struct Machine *m,
++                                                  unsigned *n) {
++  u64 key;
++  unsigned left = *n;
++  struct MvlInsn *e;
++  if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
++    ResetInstructionCache(m);
++    atomic_store_explicit(&m->opcache->invalidated, false,
++                          memory_order_relaxed);
++  }
++  SetCodeid(m);
++  do {
++    --left;
++    key = m->opcache->codeid | m->ip;
++    e = GetInsnSlot(key);
++    if (UNLIKELY(e->key != key)) e = DecodeAt(m, m->ip);
++    m->oplen = e->length;
++    m->ip += e->length;
++    if (UNLIKELY(e->func == OpSyscall)) {
++      *n = left;
++      return e;
++    }
++    e->func(m, e->rde, e->disp, e->uimm0);
++    if (UNLIKELY(m->stashaddr)) CommitStash(m);
++    m->oplen = 0;
++  } while (left && LIKELY(!m->attention));
++  *n = left;
++  return 0;
++}
++
++// Runs the guest for a while. `left` is what the last call returned.
++unsigned RunGuest(struct Machine *m, unsigned left) {
++  struct MvlInsn *e;
++  if ((e = RunInstructions(m, &left))) {
++    OpSyscall(m, e->rde, e->disp, e->uimm0);
++    m->oplen = 0;
++  }
++  if (!left) {
++    left = kMvlTickPeriod;
++    MvlSchedTick();
++  }
++  return left;
++}
++#endif
++
+ void Actor(struct Machine *mm) {
+ #ifdef __CYGWIN__
+   // TODO: Why does JIT clobber %rbx on Cygwin?
+@@ -2442,20 +2551,21 @@ void Actor(struct Machine *mm) {
+   struct Machine *m;
+ #endif
+ #ifdef __EMSCRIPTEN__
+-  unsigned ticks = 0;
++  unsigned left = kMvlTickPeriod;
+ #endif
+   for (g_machine = mm, m = mm;;) {
+ #ifndef __CYGWIN__
+     STATISTIC(++interps);
+ #endif
+     if (!atomic_load_explicit(&m->attention, memory_order_acquire)) {
++#ifdef __EMSCRIPTEN__
++      left = RunGuest(m, left);
++#else
+       ExecuteInstruction(m);
++#endif
+     } else {
+       CheckForSignals(m);
+     }
+-#ifdef __EMSCRIPTEN__
+-    if (!(++ticks % kMvlTickPeriod)) MvlSchedTick();
+-#endif
+   }
+ }
+ 
+diff --git a/blink/machine.h b/blink/machine.h
+index 690e280..9054f22 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -278,6 +278,9 @@ struct OpCache {
+   bool writable;
+   _Atomic(bool) invalidated;
+   u64 icache[512][kInstructionBytes / 8];
++#ifdef __EMSCRIPTEN__
++  u64 codeid;  // tells our code from that of other programs. See DecodeAt()
++#endif
+ };
+ 
+ struct System {
+@@ -476,7 +479,7 @@ struct Machine {               //
+   i8 trapno;                             //
+   i8 segvcode;                           //
+   bool faultwrite;                       // segfault was caused by write
+-  struct MachineTlb tlb[32];             //
++  struct MachineTlb tlb[256];             //
+   sigjmp_buf onhalt;                     //
+   struct sigaltstack_linux sigaltstack;  //
+   i64 robust_list;                       //
+@@ -574,6 +577,7 @@ _Noreturn void OpUdImpl(struct Machine *);
+ _Noreturn void OpUd(P);
+ void OpHlt(P);
+ void JitlessDispatch(P);
++unsigned RunGuest(struct Machine *, unsigned);
+ void RestoreIp(struct Machine *);
+ void CheckForSignals(struct Machine *);
+ void UnlockRobustFutexes(struct Machine *);
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index 83b342b..19f3390 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -426,7 +426,9 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
+     memset(&m->path, 0, sizeof(m->path));
+     memset(&m->freelist, 0, sizeof(m->freelist));
+     memset(&m->pagelocks, 0, sizeof(m->pagelocks));
++#ifndef __EMSCRIPTEN__
+     ResetInstructionCache(m);
++#endif
+     m->insyscall = false;
+     m->nofault = false;
+     m->sysdepth = 0;
+@@ -1371,6 +1373,12 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
+               goto MemoryDisappeared;
+             }
+           }
++#ifdef __EMSCRIPTEN__
++          // code that can be written to can't be remembered
++          if (!(pt2 & PAGE_XD) && (pt2 & PAGE_RW)) {
++            executable_code_was_made_non_executable = true;
++          }
++#endif
+           // check for exec -> non-exec
+           if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {
+             executable_code_was_made_non_executable = true;
+diff --git a/blink/reset.c b/blink/reset.c
+index ea8aa02..125f6f1 100644
+--- a/blink/reset.c
++++ b/blink/reset.c
+@@ -108,6 +108,9 @@ void ResetTlb(struct Machine *m) {
+ void ResetInstructionCache(struct Machine *m) {
+   STATISTIC(++icache_resets);
+   memset(m->opcache->icache, 0, sizeof(m->opcache->icache));
++#ifdef __EMSCRIPTEN__
++  m->opcache->codeid = 0;
++#endif
+   m->opcache->codevirt = 0;
+   m->opcache->codehost = 0;
+ }
+diff --git a/blink/syscall.c b/blink/syscall.c
+index 9e823e6..acda4fd 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -161,19 +161,7 @@ int em_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+ }
+ 
+ ssize_t em_readv(int fd, const struct iovec *iov, int iovcnt) {
+-  // Only poll-loop on stdin (fd 0) — regular file reads must not block
+-  if (fd == 0) {
+-    struct pollfd pfd;
+-    pfd.fd = fd;
+-    pfd.events = POLLIN;
+-    while (em_poll(&pfd, 1, 0) == 0) {
+-      emscripten_sleep(50);
+-    }
+-  }
+-  size_t ret = VfsReadv(fd, iov, iovcnt);
+-  if (ret == -1 && errno == EAGAIN)
+-    emscripten_sleep(50);
+-  return ret;
++  return VfsReadv(fd, iov, iovcnt);
+ }
+ #endif
+ 
+@@ -230,21 +218,22 @@ const char *GetDirFildesPath(struct System *s, int fildes) {
+ 
+ void SignalActor(struct Machine *m) {
+ #ifdef __EMSCRIPTEN__
+-  unsigned ticks = 0;
++  unsigned left = kMvlTickPeriod;
+ #endif
+   for (;;) {
+     STATISTIC(++interps);
++#ifdef __EMSCRIPTEN__
++    // A handler that leaves with siglongjmp() runs the rest of its program
++    // in here, so this has to be as good a loop as Actor().
++    left = RunGuest(m, left);
++#else
+     JitlessDispatch(DISPATCH_NOTHING);
++#endif
+     if (atomic_load_explicit(&m->attention, memory_order_acquire)) {
+       if (m->restored)
+         break;
+       CheckForSignals(m);
+     }
+-#ifdef __EMSCRIPTEN__
+-    // A handler that leaves with siglongjmp() runs the rest of its program
+-    // in here, so this has to be as good a loop as Actor().
+-    if (!(++ticks % kMvlTickPeriod)) MvlSchedTick();
+-#endif
+   }
+ }
+ 
+@@ -633,6 +622,7 @@ void em_reset_children(void);
+ void em_reset_children(void) {
+   MvlSchedReset();
+   MvlProcReset();
++  umask(022);
+ }
+ 
+ // Asks the running command to end. The host may call this at any time.
+@@ -823,7 +813,7 @@ void EmDbgf(const char *fmt, ...);
+ // MvlProcExited (mvl_proc.c), which mvl_dispatch.c deliberately
+ // doesn't know about (it's syscall.c-private, reused as-is from the old
+ // synchronous path).
+-static void EmForkChildEntry(struct Machine *m) {
++void EmForkChildEntry(struct Machine *m) {
+   int rc;
+   g_machine = m;
+   if (!(rc = sigsetjmp(m->onhalt, 1))) {
+@@ -956,7 +946,10 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+     memset(&m2->path, 0, sizeof(m2->path));
+     memset(&m2->freelist, 0, sizeof(m2->freelist));
+     memset(&m2->pagelocks, 0, sizeof(m2->pagelocks));
+-    ResetInstructionCache(m2);
++    // The child has the same code at the same addresses, so it can go on using
++    // what was decoded so far. See DecodeAt().
++    m2->opcache->codevirt = 0;
++    m2->opcache->codehost = 0;
+     m2->insyscall = false;
+     m2->nofault = false;
+     m2->sysdepth = 0;
+@@ -1008,7 +1001,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   // posix_spawn trampoline, which genuinely do want to share a System.
+   if (!stack && !(flags & CLONE_VM_LINUX)) {
+     if (!(m2 = EmForkPrivate(m))) return eagain();
+-    if (MvlSchedSpawnOwnSystem(m2, EmForkChildEntry) != 0) {
++    if (MvlSchedSpawnOwnSystem(m2) != 0) {
+       EmCloseAllFds(m2->system);  // DestroyFds would leak the dup'd host fds
+       FreeMachine(m2);  // orphan branch frees the System too — no FreeSystem here
+       return eagain();
+@@ -1059,7 +1052,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   // of them before it execs. They live on the System it still shares with us,
+   // so ours are put back once it has moved on.
+   memcpy(hands, m->system->hands, sizeof(hands));
+-  if (MvlSchedSpawnWithEntry(m2, EmForkChildEntry, EmDupFdsForChild(m)) != 0) {
++  if (MvlSchedSpawnBorrower(m2, EmDupFdsForChild(m)) != 0) {
+ #ifdef MVL_NATIVE_DEBUG
+     fprintf(g_mvldbg, "[Fork] MvlSchedSpawnWithEntry FAILED\n");
+ #endif
+@@ -3601,6 +3594,21 @@ extern "C"
+ }
+ #endif
+ 
++#ifdef __EMSCRIPTEN__
++// A terminal is the one thing besides a pipe that may have nothing to read yet.
++static int EmWaitForInput(struct Machine *m, struct Fd *fd) {
++  bool waited = false;
++  struct pollfd pfd = {.fd = fd->fildes, .events = POLLIN};
++  if (fd->realfd) return 0;
++  while (!MvlPollFd(fd, &pfd)) {
++    if (CheckInterrupt(m, true)) return eintr();
++    MvlSchedWait(&waited, AddTime(GetTime(), FromMilliseconds(kPollingMs)),
++                 false);
++  }
++  return 0;
++}
++#endif
++
+ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+   i64 rc;
+   int oflags, realfd;
+@@ -3631,6 +3639,10 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+     return -1;
+   if ((oflags & O_ACCMODE) == O_WRONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (size && !fd->pipe_ref && EmWaitForInput(m, fd) == -1)
++    return -1;
++#endif
+ #ifdef __EMSCRIPTEN__
+   if (size && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
+     return rc;
+@@ -3829,6 +3841,10 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+     return -1;
+   if ((oflags & O_ACCMODE) == O_WRONLY)
+     return ebadf();
++#ifdef __EMSCRIPTEN__
++  if (iovlen && !fd->pipe_ref && EmWaitForInput(m, fd) == -1)
++    return -1;
++#endif
+ #ifdef __EMSCRIPTEN__
+   if (iovlen && offset == -1 && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
+     return rc;
+@@ -4984,6 +5000,9 @@ static int SysGetpriority(struct Machine *m, i32 which, u32 who) {
+ }
+ 
+ static int SysSetpriority(struct Machine *m, i32 which, u32 who, int prio) {
++#ifdef __EMSCRIPTEN__
++  return 0;  // everyone gets the same share here
++#endif
+   return setpriority(XlatPrio(which), who, prio);
+ }
+ 

@@ -48,6 +48,10 @@ const CASES = [
   ["timeout ends a program that only computes", "timeout 1 sh -c 'while :; do :; done'; echo $?", "124"],
   ["timeout passes the status on", "timeout 5 sh -c 'exit 7'; echo $?", "7"],
   ["timeout -s KILL", "timeout -s KILL 1 sleep 9; echo $?", "137"],
+  // what a mistake looks like
+  ["a syntax error is reported", "if true; then echo x", '/bin/sh: 1: Syntax error: end of file unexpected (expecting "fi")'],
+  ["/dev/zero", "head -c 3 /dev/zero | od -An -tx1", " 00 00 00"],
+  ["new files have the usual permissions", "touch /tmp/perm; stat -c %a /tmp/perm", "644"],
   // memory of forked programs
   ["a fork sees data its parent never touched", "timeout 1 yes > /tmp/yes; echo $?; head -1 /tmp/yes; rm /tmp/yes", "124\ny"],
   ["a program outlives its parent", "sh -c '(sleep 0.3; echo late; /bin/echo later) & echo x'; sleep 1; echo end", "x\nlate\nlater\nend"],

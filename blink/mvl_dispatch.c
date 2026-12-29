@@ -37,7 +37,7 @@ struct MvlThread {
   char *stack;  // host fiber stack (NOT the guest's own stack); malloc'd.
   bool done;
   struct MvlThread *next;  // circular ring; g_mvl_current is our position in it.
-  void (*custom_entry)(struct Machine *);  // 0 => use MvlThreadEntry.
+  bool is_process;         // a forked process, or else a thread of one
   // A posix_spawn child runs on its parent's System until it execs, but fd
   // tables live on the System, and the child has its own. So the child's table
   // is put in place only while the child runs. See MvlSchedEnterFds.
@@ -129,24 +129,15 @@ static void MvlThreadEntry(void *arg) {
   MvlSchedThreadExitAndYield();
 }
 
-// SchedMakeContext's fiber entry always receives the MvlThread WRAPPER as
-// its void* arg (set below), never the Machine* directly — MvlThreadEntry
-// already knows this (it unwraps t->m itself). A custom entry (Fork()'s
-// EmForkChildEntry) is written against the simpler (struct Machine *)
-// contract documented in mvl_dispatch.h, so this trampoline does the same
-// unwrap on its behalf before calling it — got this backwards once already
-// (a caller-supplied entry cast `arg` straight to `struct Machine *`,
-// which is actually `t`; t->m, the real Machine*, happens to sit at t's
-// own offset 0, so the misread silently "succeeded" as a plausible-looking
-// but wrong pointer instead of crashing immediately, which is what made it
-// hard to spot).
-static void MvlCustomEntryTrampoline(void *arg) {
+// Asyncify only finds its way back through direct calls (see build.sh), so this
+// isn't handed over as a function pointer.
+static void MvlProcessEntry(void *arg) {
   struct MvlThread *t = (struct MvlThread *)arg;
-  t->custom_entry(t->m);
+  EmForkChildEntry(t->m);
 }
 
 static int MvlSchedSpawnInternal(struct Machine *m2,
-                                 void (*custom_entry)(struct Machine *),
+                                 bool is_process,
                                  bool independent_fds, struct Dll *fds_list) {
   struct MvlThread *t, *last;
   MvlSchedEnsureMain();
@@ -159,11 +150,11 @@ static int MvlSchedSpawnInternal(struct Machine *m2,
   t->m = m2;
   t->running = m2;
   t->done = false;
-  t->custom_entry = custom_entry;
+  t->is_process = is_process;
   t->independent_fds = independent_fds;
   t->fds_list = fds_list;
   SchedMakeContext(&t->ctx,
-                   custom_entry ? MvlCustomEntryTrampoline : MvlThreadEntry,
+                   is_process ? MvlProcessEntry : MvlThreadEntry,
                    t->stack, MVL_THREAD_STACK_SIZE, &g_mvl_main.ctx, t);
   // Last in line, so that jobs start in the order they were asked for.
   for (last = g_mvl_current; last->next != g_mvl_current;) last = last->next;
@@ -175,19 +166,17 @@ static int MvlSchedSpawnInternal(struct Machine *m2,
 }
 
 int MvlSchedSpawnThread(struct Machine *m2) {
-  return MvlSchedSpawnInternal(m2, 0, false, 0);
+  return MvlSchedSpawnInternal(m2, false, false, 0);
 }
 
-int MvlSchedSpawnWithEntry(struct Machine *m2, void (*entry)(struct Machine *m),
-                           struct Dll *fds_list) {
-  return MvlSchedSpawnInternal(m2, entry, true, fds_list);
+int MvlSchedSpawnBorrower(struct Machine *m2, struct Dll *fds_list) {
+  return MvlSchedSpawnInternal(m2, true, true, fds_list);
 }
 
 // Real fork(): the child owns its System, and with it its fd table
 // (REAL-FORK.md).
-int MvlSchedSpawnOwnSystem(struct Machine *m2,
-                           void (*entry)(struct Machine *m)) {
-  return MvlSchedSpawnInternal(m2, entry, false, 0);
+int MvlSchedSpawnOwnSystem(struct Machine *m2) {
+  return MvlSchedSpawnInternal(m2, true, false, 0);
 }
 
 bool MvlSchedForEach(MvlSchedVisitor *visit, void *arg) {
@@ -197,7 +186,7 @@ bool MvlSchedForEach(MvlSchedVisitor *visit, void *arg) {
   t = g_mvl_current;
   do {
     next = t->next;
-    if (visit(t->running, t != &g_mvl_main && !t->custom_entry, arg)) {
+    if (visit(t->running, t != &g_mvl_main && !t->is_process, arg)) {
       return true;
     }
     t = next;
@@ -207,7 +196,7 @@ bool MvlSchedForEach(MvlSchedVisitor *visit, void *arg) {
 
 bool MvlSchedIsThread(void) {
   return g_mvl_current && g_mvl_current != &g_mvl_main &&
-         !g_mvl_current->custom_entry;
+         !g_mvl_current->is_process;
 }
 
 bool MvlSchedIsBeforeExec(int tid) {
@@ -224,7 +213,7 @@ void MvlSchedDropThreads(struct System *sys) {
   struct MvlThread *t, *p;
   if (!g_mvl_current) return;
   for (p = g_mvl_current; (t = p->next) != g_mvl_current;) {
-    if (t != &g_mvl_main && !t->custom_entry && t->m->system == sys) {
+    if (t != &g_mvl_main && !t->is_process && t->m->system == sys) {
       p->next = t->next;
       g_mvl_ring_size--;
       FreeMachine(t->m);

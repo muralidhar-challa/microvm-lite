@@ -47,6 +47,9 @@ fi
 # ends its writer, each process has its own file table and its own children,
 # and the host can stop a command. The code is in mvl_proc.c and mvl_dispatch.c.
 #
+# speed.patch: a main loop that remembers decoded instructions for the whole
+# program (it was 512 bytes' worth), and keeps system calls out of the hot part.
+#
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"
@@ -74,6 +77,15 @@ echo "[4/6] Building blink WASM..."
 mkdir -p "$OUT_DIR"
 cp "$BLINK_DIR/config.h" "$SRC_DIR/config.h"
 
+# Asyncify lets the guest pause in the middle of C code, by adding code to every
+# function that could be on the stack at that point. It can't see where a
+# function pointer leads, so by default that is nearly all of them, including
+# every x86 instruction, and they get about twice as slow.
+# ASYNCIFY_IGNORE_INDIRECT says that nothing called through a pointer pauses.
+# So whatever does pause has to be called directly, all the way down from
+# Actor(). The two exceptions are Emscripten's own: invoke_* and dynCall_*, which
+# setjmp() and new fibers go through.
+
 cd "$SRC_DIR"
 emcc \
   $(ls blink/*.c | grep -vE 'blinkenlights|cga\.c|mda\.c|panel\.c|ppc\.c|xnu\.c|/jit\.c|jitflush\.c|magikarp|ancillary|sysinfo|statfs|cpucount|mkfifo|devfs|procfs|pty|ioctl|seekdir|memccpy|mkfifoat|wcwidth|vasprintf|oneoff') \
@@ -88,12 +100,14 @@ emcc \
   "-DBUILD_MODE=\"wasm\"" "-DBUILD_TOOLCHAIN=\"emcc\"" \
   "-DBLINK_COMMITS=\"0\"" "-DBLINK_GITSHA=\"$BLINK_COMMIT\"" \
   "-DBUILD_TIMESTAMP=\"now\"" "-DCONFIG_ARGUMENTS=\"\"" \
-  -O2 \
+  -O3 -flto \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s EXPORTED_RUNTIME_METHODS='["callMain","ccall","FS","TTY","ENV","HEAPU32","stringToNewUTF8","UTF8ToString"]' \
   -s EXPORTED_FUNCTIONS='["_main","_malloc","_free","_em_reset_getopt","_em_reset_children","_em_main","_em_last_exit","_em_stop","_em_fiber_selftest","_em_fiber_selftest_log","_em_sched_phase2_test"]' \
   -s INVOKE_RUN=0 -s EXIT_RUNTIME=0 -s FORCE_FILESYSTEM=1 \
-  -s ASYNCIFY -s ASYNCIFY_IMPORTS='["emscripten_sleep","__asyncjs__em_http_fetch"]' \
+  -s ASYNCIFY -s ASYNCIFY_IGNORE_INDIRECT=1 \
+  -s ASYNCIFY_IMPORTS='["emscripten_sleep","__asyncjs__em_http_fetch","invoke_*"]' \
+  -s ASYNCIFY_ADD='["dynCall_*"]' \
   -s STACK_SIZE=33554432 \
   -sUSE_ZLIB=1
 
