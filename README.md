@@ -136,8 +136,9 @@ legitimately run for minutes.
   that runs in its place, in the same process: same arguments, files, pipes,
   signals and exit status. `{"url": …, "names": […]}` does it for some applets
   only. The reference build has toybox's filters (`sort`, `grep`, `sed` and so
-  on). `native/build.sh` builds a C program that way. It can start others with
-  `system()` and `popen()`, but has no `fork()`, no threads and no signal
+  on). `native/build.sh` builds a C program that way, and
+  `native/build-rust.sh` the programs of a Rust crate. A C program can start others with
+  `system()` and `popen()`. There's no `fork()`, no threads and no signal
   handlers, and about 1,000 levels of recursion. If the copy isn't loaded yet or
   can't start, the x86 program runs.
 - **A second shell.** `/bin/sh` is dash: quick, but it only knows POSIX syntax.

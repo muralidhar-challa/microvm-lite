@@ -9,6 +9,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -18,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -39,7 +43,9 @@ IMPORT(get) int vm_get(void *, guest, size_t);
 enum {
   kRead, kWrite, kOpen, kClose, kStat, kFstat, kLstat, kPoll, kLseek, kMmap,
   kMunmap = 11, kSigaction = 13, kIoctl = 16, kAccess = 21, kDup = 32,
-  kNanosleep = 35, kGetpid = 39, kFork = 57, kWait4 = 61, kKill, kFcntl = 72,
+  kNanosleep = 35, kGetpid = 39, kSocket = 41, kConnect, kSendto = 44,
+  kRecvfrom, kShutdown = 48, kGetsockname = 51, kGetpeername,
+  kSetsockopt = 54, kGetsockopt, kFork = 57, kWait4 = 61, kKill, kFcntl = 72,
   kFsync = 74, kTruncate = 76, kFtruncate, kGetcwd = 79, kChdir, kUmask = 95,
   kGetuid = 102, kGetgid = 104, kGeteuid = 107, kGetegid, kGetppid = 110,
   kGetdents = 217, kClockGettime = 228, kExitGroup = 231, kOpenat = 257,
@@ -314,6 +320,10 @@ int __syscall_ioctl(int fd, int op, ...) {
   va_start(va, op);
   arg = va_arg(va, void *);
   va_end(va);
+  if (op == FIONBIO) {
+    vm_put(Room(), arg, 4);
+    return Sys3(kIoctl, fd, op, Room());
+  }
   if (!n) return -ENOTTY;
   if ((rc = Sys3(kIoctl, fd, op, Room())) >= 0) vm_get(arg, Room(), n);
   return rc;
@@ -444,6 +454,108 @@ uid_t __syscall_geteuid32(void) { return Sys0(kGeteuid); }
 gid_t __syscall_getegid32(void) { return Sys0(kGetegid); }
 pid_t getpid(void) { return Sys0(kGetpid); }
 pid_t getppid(void) { return Sys0(kGetppid); }
+
+// ---- network ---------------------------------------------------------------
+// Addresses look the same on both sides.
+
+int __syscall_socket(int domain, int type, int protocol, int x, int y, int z) {
+  return Sys3(kSocket, domain, type, protocol);
+}
+int __syscall_connect(int fd, const struct sockaddr *addr, socklen_t n, int x,
+                      int y, int z) {
+  vm_put(Room(), addr, n);
+  return Sys3(kConnect, fd, Room(), n);
+}
+int __syscall_shutdown(int fd, int how, int x, int y, int z, int w) {
+  return Sys2(kShutdown, fd, how);
+}
+int __syscall_sendto(int fd, const void *buf, size_t n, int flags,
+                     const struct sockaddr *addr, socklen_t alen) {
+  if (addr) return -EOPNOTSUPP;
+  if (n > kData) n = kData;
+  vm_put(Room(), buf, n);
+  return (int)Sys(kSendto, fd, Room(), n, flags, 0);
+}
+int __syscall_recvfrom(int fd, void *buf, size_t n, int flags,
+                       struct sockaddr *addr, socklen_t *alen) {
+  int rc = (int)Sys(kRecvfrom, fd, Room(), n < kData ? n : kData, flags, 0);
+  if (rc > 0) vm_get(buf, Room(), rc);
+  if (alen) *alen = 0;
+  return rc;
+}
+static int SocketName(int nr, int fd, struct sockaddr *addr, socklen_t *n) {
+  int rc;
+  vm_put(Room(), n, sizeof(*n));
+  if ((rc = Sys3(nr, fd, Room() + 16, Room())) < 0) return rc;
+  vm_get(addr, Room() + 16, *n);
+  vm_get(n, Room(), sizeof(*n));
+  return rc;
+}
+int __syscall_getsockname(int fd, struct sockaddr *addr, socklen_t *n, int x,
+                          int y, int z) {
+  return SocketName(kGetsockname, fd, addr, n);
+}
+int __syscall_getpeername(int fd, struct sockaddr *addr, socklen_t *n, int x,
+                          int y, int z) {
+  return SocketName(kGetpeername, fd, addr, n);
+}
+int __syscall_setsockopt(int fd, int level, int name, const void *val,
+                         socklen_t n, int x) {
+  vm_put(Room(), val, n);
+  return (int)Sys(kSetsockopt, fd, level, name, Room(), n);
+}
+int __syscall_getsockopt(int fd, int level, int name, void *val, socklen_t *n,
+                         int x) {
+  int rc;
+  vm_put(Room(), n, sizeof(*n));
+  if ((rc = (int)Sys(kGetsockopt, fd, level, name, Room() + 16, Room())) < 0) {
+    return rc;
+  }
+  vm_get(val, Room() + 16, *n);
+  vm_get(n, Room(), sizeof(*n));
+  return rc;
+}
+
+// Numbers and /etc/hosts, which is all the guest has.
+int getaddrinfo(const char *host, const char *service,
+                const struct addrinfo *hints, struct addrinfo **res) {
+  struct Result {
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+  } *r;
+  FILE *f;
+  char line[512], *word, *save;
+  struct in_addr addr = {htonl(INADDR_LOOPBACK)};
+  bool found = !host || inet_pton(AF_INET, host, &addr) == 1;
+  if (hints && hints->ai_family == AF_INET6) return EAI_NONAME;
+  if (!found && (f = fopen("/etc/hosts", "re"))) {
+    while (!found && fgets(line, sizeof(line), f)) {
+      line[strcspn(line, "#\n")] = 0;
+      if (!(word = strtok_r(line, " \t", &save))) continue;
+      if (inet_pton(AF_INET, word, &addr) != 1) continue;
+      while ((word = strtok_r(0, " \t", &save))) {
+        if (!strcasecmp(word, host)) found = true;
+      }
+    }
+    fclose(f);
+  }
+  if (!found) return EAI_NONAME;
+  if (!(r = calloc(1, sizeof(*r)))) return EAI_MEMORY;
+  r->sin.sin_family = AF_INET;
+  r->sin.sin_addr = addr;
+  r->sin.sin_port = htons(service ? atoi(service) : 0);
+  r->ai.ai_family = AF_INET;
+  r->ai.ai_socktype =
+      hints && hints->ai_socktype ? hints->ai_socktype : SOCK_STREAM;
+  r->ai.ai_protocol = hints ? hints->ai_protocol : 0;
+  r->ai.ai_addr = (struct sockaddr *)&r->sin;
+  r->ai.ai_addrlen = sizeof(r->sin);
+  *res = &r->ai;
+  return 0;
+}
+void freeaddrinfo(struct addrinfo *ai) {
+  free(ai);
+}
 
 // ---- time and randomness ---------------------------------------------------
 
