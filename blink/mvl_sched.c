@@ -1,5 +1,6 @@
 #include "mvl_sched.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -49,6 +50,10 @@ void SchedInitCurrentContext(SchedCtx *ctx) {
 void SchedMakeContext(SchedCtx *ctx, void (*entry)(void *arg), char *stack,
                       size_t stacksize, SchedCtx *link, void *arg) {
   (void)link;  // Fibers have no uc_link equivalent; entry must not return.
+  // The stack grows down from its end, and compiled code counts on that being a
+  // multiple of 16: it picks array elements with an "or". malloc() only promises
+  // 8, and off by that, such code quietly reads the wrong element.
+  stacksize -= ((uintptr_t)stack + stacksize) & 15;
   emscripten_fiber_init(&ctx->fiber, entry, arg, stack, stacksize,
                         ctx->asyncify_stack, sizeof(ctx->asyncify_stack));
 }
@@ -71,8 +76,8 @@ void SchedSwap(SchedCtx *from, SchedCtx *to) {
 #define SCHED_SELFTEST_STACK 65536
 
 static SchedCtx g_st_main, g_st_a, g_st_b;
-static char g_st_stack_a[SCHED_SELFTEST_STACK];
-static char g_st_stack_b[SCHED_SELFTEST_STACK];
+static _Alignas(16) char g_st_stack_a[SCHED_SELFTEST_STACK];
+static _Alignas(16) char g_st_stack_b[SCHED_SELFTEST_STACK];
 static int g_st_counter;  // SHARED, not per-context — the whole point.
 // +1: never written by the swap loop (it stops at SCHED_SELFTEST_SWAPS
 // bytes), stays 0 from the memset() below — a free NUL terminator so JS can
@@ -84,6 +89,9 @@ static void SchedSelftestBody(char who) {
   SchedCtx *self = (who == 'A') ? &g_st_a : &g_st_b;
   SchedCtx *peer = (who == 'A') ? &g_st_b : &g_st_a;
   for (;;) {
+#ifdef __EMSCRIPTEN__
+    if (emscripten_stack_get_current() & 15) who = '!';
+#endif
     g_st_log[g_st_logn++] = who;
     g_st_counter++;
     if (g_st_logn >= SCHED_SELFTEST_SWAPS) {
@@ -106,7 +114,9 @@ int SchedSelftest(void) {
   SchedInitCurrentContext(&g_st_main);
   SchedMakeContext(&g_st_a, SchedSelftestA, g_st_stack_a, sizeof(g_st_stack_a),
                    &g_st_main, 0);
-  SchedMakeContext(&g_st_b, SchedSelftestB, g_st_stack_b, sizeof(g_st_stack_b),
+  // B gets a stack like malloc() may give out, which isn't a multiple of 16.
+  SchedMakeContext(&g_st_b, SchedSelftestB, g_st_stack_b + 8,
+                   sizeof(g_st_stack_b) - 16,
                    &g_st_main, 0);
 
   SchedSwap(&g_st_main, &g_st_a);

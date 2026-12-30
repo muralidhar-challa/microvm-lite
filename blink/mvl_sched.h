@@ -22,6 +22,7 @@ typedef struct SchedCtx {
 #elif defined(__EMSCRIPTEN__)
 
 #include <emscripten/fiber.h>
+#include <emscripten/stack.h>
 typedef struct SchedCtx {
   emscripten_fiber_t fiber;
   char asyncify_stack[4096];

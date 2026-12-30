@@ -53,6 +53,11 @@ fi
 # process-state.patch: each process has its own directory and umask, which used to
 # be shared by all of them, and can open /dev/fd/N.
 #
+# fixes.patch: bsf and bsr leave their register alone for zero, which compilers
+# count on. And no page locks: only one thing runs at a time here, so waiting for
+# one to be released never ended.
+#
+#
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"

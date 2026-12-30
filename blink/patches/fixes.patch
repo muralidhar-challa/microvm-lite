@@ -1,0 +1,45 @@
+diff --git a/blink/machine.c b/blink/machine.c
+index eb577d7..ed9c361 100644
+--- a/blink/machine.c
++++ b/blink/machine.c
+@@ -1103,9 +1103,13 @@ static u64 AluBsr(u64 x, struct Machine *m) {
+ }
+ 
+ static void Bitscan(P, u64 op(u64, struct Machine *)) {
+-  WriteRegister(
+-      rde, RegRexrReg(m, rde),
+-      op(ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A)), m));
++  u64 x = ReadMemory(rde, GetModrmRegisterWordPointerReadOszRexw(A));
++  u64 y = op(x, m);
++  // For zero, bsf and bsr leave the register as it was. Compilers count on it:
++  // they put the answer they want for zero in there first.
++  if (x || (op != AluBsf && op != AluBsr)) {
++    WriteRegister(rde, RegRexrReg(m, rde), y);
++  }
+   if (IsMakingPath(m)) {
+     Jitter(A,
+            "wB"     // res0 = GetRegOrMem[force16+bit](RexbRm)
+diff --git a/blink/memory.c b/blink/memory.c
+index 5b6ab74..78859aa 100644
+--- a/blink/memory.c
++++ b/blink/memory.c
+@@ -236,8 +236,11 @@ TryAgain:
+   if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
+     return 0;
+   }
++#ifndef __EMSCRIPTEN__
+   // system calls lock the pages they access
+   // this prevents race conditions w/ munmap
++  // (not here: threads are fibers, and none of them holds on to a host pointer
++  // while it lets others run. Waiting for a lock would stop them all.)
+   if (m->insyscall && !m->nofault && !HasPageLock(m, page)) {
+     if ((entry & PAGE_LOCKS) < PAGE_LOCKS) {
+       if (CasPte(pslot, entry, entry + PAGE_LOCK)) {
+@@ -259,6 +262,7 @@ TryAgain:
+       return 0;
+     }
+   }
++#endif
+   m->tlb[tlbkey].page = page;
+   m->tlb[tlbkey].entry = entry;
+   return entry;
