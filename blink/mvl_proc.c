@@ -11,6 +11,11 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#if !defined(MVL_NATIVE_DEBUG)
+#include <emscripten/heap.h>
+#include <malloc.h>
+#endif
+
 #include "blink/assert.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
@@ -250,12 +255,12 @@ int MvlSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
   }
   LOCK(&m->system->fds.lock);
   for (i = 0; i < 2; ++i) {
-    unassert(fds[i] = AddFd(&m->system->fds, rfds[i], oflags));
+    unassert(fds[i] = AddHostFd(&m->system->fds, rfds[i], oflags));
     fds[i]->socktype = SOCK_STREAM;
     fds[i]->pipe_ref = refs[i];
     fds[i]->pipe_out = refs[!i];
     MvlPipeSetNonblock(fds[i], !!(oflags & O_NDELAY));
-    Write32(fds_linux[i], rfds[i]);
+    Write32(fds_linux[i], fds[i]->fildes);
   }
   UNLOCK(&m->system->fds.lock);
   unassert(!CopyToUserWrite(m, addr, fds_linux, sizeof(fds_linux)));
@@ -295,6 +300,28 @@ bool MvlPageDrop(u64 page) {
     free(e);
   }
   return true;
+}
+
+#define MVL_SPARE_MEMORY (256 << 20)
+#define MVL_MAX_PROCESSES 500
+
+size_t EmFreePages(void);  // memorymalloc.c
+
+bool MvlRoomFor(size_t bytes) {
+#if defined(MVL_NATIVE_DEBUG)
+  return true;
+#else
+  size_t left = emscripten_get_heap_max() - (size_t)sbrk(0);
+  bytes += MVL_SPARE_MEMORY;
+  // What was freed counts too, but adding that up takes a while.
+  return left > bytes ||
+         left + EmFreePages() * 4096 + mallinfo().fordblks > bytes;
+#endif
+}
+
+bool MvlProcMayStart(struct Machine *m) {
+  return MvlSchedCount() < MVL_MAX_PROCESSES &&
+         MvlRoomFor(m->system->rss * 4096);
 }
 
 // ---- processes ------------------------------------------------------------

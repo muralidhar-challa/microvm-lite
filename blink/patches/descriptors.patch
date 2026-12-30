@@ -1,0 +1,576 @@
+diff --git a/blink/close.c b/blink/close.c
+index 6ddcb3d..dbc6584 100644
+--- a/blink/close.c
++++ b/blink/close.c
+@@ -42,7 +42,7 @@ static int CloseFd(struct Fd *fd) {
+ #ifdef __EMSCRIPTEN__
+   // Covers close(), close_range(), and O_CLOEXEC exec teardown — every path
+   // that retires a guest fd for good must drop its virtual-socket entry.
+-  EmSockOnClose(fd->fildes);
++  EmSockOnClose(fd->realfd);
+   // Same coverage, for the count of a pipe's open ends.
+   MvlPipeDrop(fd);
+   MvlEventDrop(fd);
+@@ -144,7 +144,7 @@ static int SysCloseRangeCloexec(struct Machine *m, u32 first, u32 last) {
+     if (first <= (u32)fd->fildes && (u32)fd->fildes <= last) {
+       if (~fd->oflags & O_CLOEXEC) {
+         fd->oflags |= O_CLOEXEC;
+-        VfsFcntl(fd->fildes, F_SETFD, FD_CLOEXEC);
++        VfsFcntl(fd->realfd, F_SETFD, FD_CLOEXEC);
+       }
+     }
+   }
+diff --git a/blink/fds.c b/blink/fds.c
+index 1483cec..4216965 100644
+--- a/blink/fds.c
++++ b/blink/fds.c
+@@ -86,13 +86,31 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
+   return fd2;
+ }
+ 
+-// See fds.h's realfd comment. Falls back to `fildes` itself (identity) when
+-// unregistered — matches the existing convention elsewhere in this file
+-// (SysDup1 etc.) of treating an untracked fd as a genuinely raw host number.
++// See fds.h's realfd comment. A number this process hasn't open is no host
++// number either: that one may well belong to another process.
+ int GetRealFd(struct Fds *fds, int fildes) {
+   struct Fd *fd;
+   if ((fd = GetFd(fds, fildes))) return fd->realfd;
+-  return fildes;
++  return -1;
++}
++
++// The lowest number from `min` that the process doesn't use. Programs count on
++// getting that one: a shell closes 0 and opens what is to be its input.
++int LowestFildes(struct Fds *fds, int min) {
++  struct Dll *e;
++  for (;; ++min) {
++    for (e = dll_first(fds->list); e; e = dll_next(fds->list, e)) {
++      if (FD_CONTAINER(e)->fildes == min) break;
++    }
++    if (!e) return min;
++  }
++}
++
++// Gives the process a number for what the host just opened as `realfd`.
++struct Fd *AddHostFd(struct Fds *fds, int realfd, int oflags) {
++  struct Fd *fd;
++  if ((fd = AddFd(fds, LowestFildes(fds, 0), oflags))) fd->realfd = realfd;
++  return fd;
+ }
+ 
+ struct Fd *GetFd(struct Fds *fds, int fildes) {
+diff --git a/blink/fds.h b/blink/fds.h
+index acccbe0..c5b22ac 100644
+--- a/blink/fds.h
++++ b/blink/fds.h
+@@ -55,13 +55,10 @@ struct Fd {
+                     // memcpy'd mid-flight from the parent, still calls it) while
+                     // realfd gets a fresh, private, never-colliding host number
+                     // (see kMinBlinkFd) for the actual duplicated resource.
+-                    // SysRead/SysWrite/CloseFd/SysDup1/SysDup2/SysDup3/SysDupf
+-                    // are the only host-I/O call sites in the fork/pipe/pipeline
+-                    // path and all resolve through this field (GetRealFd) —
+-                    // other syscalls (fcntl subcommands, lseek, sockets, ioctl)
+-                    // still address host fds by the raw guest number, an
+-                    // accepted gap since forked children don't exercise them
+-                    // for shell pipelines.
++                    // The two also differ for whatever a process opens itself:
++                    // it gets its own lowest free number, as on linux, and that
++                    // one may be taken on the host. So nothing may hand a guest
++                    // number to the host: see HOSTFD().
+   int oflags;      // host O_XXX constants
+   int socktype;    // host SOCK_XXX constants
+   bool norestart;  // is SO_RCVTIMEO in play?
+@@ -95,6 +92,11 @@ struct Fd *AddFd(struct Fds *, int, int);
+ struct Fd *ForkFd(struct Fds *, struct Fd *, int, int);
+ struct Fd *GetFd(struct Fds *, int);
+ int GetRealFd(struct Fds *, int);
++int LowestFildes(struct Fds *, int);
++struct Fd *AddHostFd(struct Fds *, int, int);
++
++// The host's number for a guest's one, or -1 if that isn't open.
++#define HOSTFD(m, fildes) GetRealFd(&(m)->system->fds, fildes)
+ void LockFd(struct Fd *);
+ void UnlockFd(struct Fd *);
+ int CountFds(struct Fds *);
+diff --git a/blink/ioctl.c b/blink/ioctl.c
+index c23bf39..7ce1bf0 100644
+--- a/blink/ioctl.c
++++ b/blink/ioctl.c
+@@ -216,7 +216,8 @@ static int IoctlFionbio(struct Machine *m, int fildes) {
+   int oflags;
+   if ((oflags = GetOflags(m, fildes)) == -1)
+     return -1;
+-  return VfsFcntl(fildes, F_SETFL, (oflags & SETFL_FLAGS) | O_NDELAY);
++  return VfsFcntl(HOSTFD(m, fildes), F_SETFL,
++                  (oflags & SETFL_FLAGS) | O_NDELAY);
+ }
+ 
+ static int IoctlFioclex(struct Machine *m, int fildes) {
+@@ -339,6 +340,7 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
+   UNLOCK(&m->system->fds.lock);
+   if (!fd)
+     return -1;
++  fildes = fd->realfd;
+   switch (request) {
+     case TIOCGWINSZ_LINUX:
+       return IoctlTiocgwinsz(m, fildes, addr, tcgetwinsize_impl);
+@@ -358,7 +360,7 @@ int SysIoctl(struct Machine *m, int fildes, u64 request, i64 addr) {
+       return IoctlTiocspgrp(m, fildes, addr);
+ #ifndef DISABLE_NONPOSIX
+     case FIONBIO_LINUX:
+-      return IoctlFionbio(m, fildes);
++      return IoctlFionbio(m, fd->fildes);
+     case FIOCLEX_LINUX:
+       return IoctlFioclex(m, fildes);
+     case FIONCLEX_LINUX:
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index 00674a9..3fba168 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -1052,6 +1052,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
+   if (fd != -1 && !(flags & PAGE_FILE)) {
+     flags |= PAGE_FILE;
+     AddFileMapViaMap(s, virt, size, fd, offset);
++    fd = GetRealFd(&s->fds, fd);  // it's mmap() that comes with a guest number
+   }
+ 
+   // add pml4t entries ensuring intermediary tables exist
+diff --git a/blink/open.c b/blink/open.c
+index 417b017..55f251e 100644
+--- a/blink/open.c
++++ b/blink/open.c
+@@ -323,15 +323,16 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
+   fprintf(g_mvldbg, "[SysOpenat] m=%p path=%s -> fildes=%d\n", (void *)m, path, fildes);
+ #endif
+   if (fildes != -1) {
+-    if (fildes >= lim) {
++    LOCK(&m->system->fds.lock);
++    if (LowestFildes(&m->system->fds, 0) >= lim) {
+       close(fildes);
+       fildes = emfile();
+     } else {
+-      LOCK(&m->system->fds.lock);
+-      unassert(fd = AddFd(&m->system->fds, fildes, sysflags));
++      unassert(fd = AddHostFd(&m->system->fds, fildes, sysflags));
+       fd->path = JoinPath(GetDirFildesPath(m->system, dirfildes), path);
+-      UNLOCK(&m->system->fds.lock);
++      fildes = fd->fildes;
+     }
++    UNLOCK(&m->system->fds.lock);
+   } else {
+ #ifdef __FreeBSD__
+     // Address FreeBSD divergence from IEEE Std 1003.1-2008 (POSIX.1)
+diff --git a/blink/pipe.c b/blink/pipe.c
+index b5af9c4..a605d95 100644
+--- a/blink/pipe.c
++++ b/blink/pipe.c
+@@ -82,7 +82,8 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
+       unassert(!VfsFcntl(rfd, F_SETFD, FD_CLOEXEC));
+       unassert(!VfsFcntl(wfd, F_SETFD, FD_CLOEXEC));
+     }
+-    if (rfd >= lim || wfd >= lim) {
++    if (LowestFildes(&m->system->fds, LowestFildes(&m->system->fds, 0) + 1) >=
++        lim) {
+       close(rfd);
+       close(wfd);
+       return emfile();
+@@ -91,8 +92,8 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
+       struct Fd *rfdo, *wfdo;
+       struct MvlPipeRef *ref = 0;
+       LOCK(&m->system->fds.lock);
+-      unassert(rfdo = AddFd(&m->system->fds, rfd, O_RDONLY | oflags));
+-      unassert(wfdo = AddFd(&m->system->fds, wfd, O_WRONLY | oflags));
++      unassert(rfdo = AddHostFd(&m->system->fds, rfd, O_RDONLY | oflags));
++      unassert(wfdo = AddHostFd(&m->system->fds, wfd, O_WRONLY | oflags));
+       if ((ref = MvlPipeNew(rfd, wfd))) {
+         rfdo->pipe_ref = ref;
+         rfdo->pipe_is_write = false;
+@@ -104,9 +105,9 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
+         }
+       }
+       UNLOCK(&m->system->fds.lock);
++      Write32(fds_linux[0], rfdo->fildes);
++      Write32(fds_linux[1], wfdo->fildes);
+     }
+-    Write32(fds_linux[0], rfd);
+-    Write32(fds_linux[1], wfd);
+     unassert(!CopyToUserWrite(m, pipefds_addr, fds_linux, sizeof(fds_linux)));
+     return 0;
+   }
+diff --git a/blink/syscall.c b/blink/syscall.c
+index 4219d4b..a7d449c 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -206,7 +206,7 @@ struct Fd *GetAndLockFd(struct Machine *m, int fildes) {
+ int GetDirFildes(int fildes) {
+   if (fildes == AT_FDCWD_LINUX)
+     return AT_FDCWD;
+-  return fildes;
++  return HOSTFD(g_machine, fildes);
+ }
+ 
+ const char *GetDirFildesPath(struct System *s, int fildes) {
+@@ -1131,7 +1131,7 @@ static struct EmSock {
+   bool used;
+   bool connected;
+   bool fetched;
+-  int fildes;
++  int fildes;  // the host's number
+   u16 port;  // network byte order, as read from the guest's sockaddr_in
+   u32 addr;  // network byte order
+ } g_em_socks[EM_MAX_SOCKETS];
+@@ -1200,6 +1200,7 @@ static void EmSockBeforeRead(struct Machine *m, i32 fildes) {
+   int resplen = 0;
+   int respptr;
+   unsigned char *a, *p;
++  fildes = HOSTFD(m, fildes);
+   if (!(s = EmSockFind(fildes))) return;
+   if (!s->connected || s->fetched) return;
+   s->fetched = true;
+@@ -1243,7 +1244,7 @@ static int EmSysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
+   unlink(path);
+   if (flags & SOCK_CLOEXEC_LINUX) VfsFcntl(fildes, F_SETFD, FD_CLOEXEC);
+   LOCK(&m->system->fds.lock);
+-  fd = AddFd(&m->system->fds, fildes,
++  fd = AddHostFd(&m->system->fds, fildes,
+              O_RDWR | (flags & SOCK_CLOEXEC_LINUX ? O_CLOEXEC : 0) |
+                  (flags & SOCK_NONBLOCK_LINUX ? O_NDELAY : 0));
+   fd->socktype = SOCK_STREAM;
+@@ -1251,14 +1252,14 @@ static int EmSysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
+   memset(&g_em_socks[i], 0, sizeof(g_em_socks[i]));
+   g_em_socks[i].used = true;
+   g_em_socks[i].fildes = fildes;
+-  return fildes;
++  return fd->fildes;
+ }
+ 
+ static int EmSysConnect(struct Machine *m, i32 fildes, i64 sockaddr_addr,
+                         u32 sockaddr_size) {
+   struct EmSock *s;
+   struct sockaddr_in_linux sin;
+-  if (!(s = EmSockFind(fildes))) return enotsock();
++  if (!(s = EmSockFind(HOSTFD(m, fildes)))) return enotsock();
+   if (sockaddr_size < sizeof(sin)) return einval();
+   if (CopyFromUserRead(m, &sin, sockaddr_addr, sizeof(sin)) == -1) {
+     return efault();
+@@ -1289,7 +1290,7 @@ static i64 EmSysSendto(struct Machine *m, i32 fildes, i64 bufaddr, u64 buflen,
+   (void)flags;  // MSG_NOSIGNAL et al are meaningless here
+   (void)sockaddr_addr;
+   (void)sockaddr_size;
+-  if (!EmSockFind(fildes) && !EmIsSocketpair(m, fildes)) return enotsock();
++  if (!EmSockFind(HOSTFD(m, fildes)) && !EmIsSocketpair(m, fildes)) return enotsock();
+   return SysWrite(m, fildes, bufaddr, buflen);
+ }
+ 
+@@ -1299,7 +1300,7 @@ static i64 EmSysRecvfrom(struct Machine *m, i32 fildes, i64 bufaddr,
+   (void)flags;
+   (void)sockaddr_addr;
+   (void)sockaddr_size_addr;
+-  if (!EmSockFind(fildes) && !EmIsSocketpair(m, fildes)) return enotsock();
++  if (!EmSockFind(HOSTFD(m, fildes)) && !EmIsSocketpair(m, fildes)) return enotsock();
+   return SysRead(m, fildes, bufaddr, buflen);  // SysRead triggers the fetch
+ }
+ 
+@@ -1337,7 +1338,7 @@ static int EmSockName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
+   u8 size_buf[4];
+   u32 avail;
+   struct sockaddr_in_linux sin;
+-  if (!(s = EmSockFind(fildes))) return enotsock();
++  if (!(s = EmSockFind(HOSTFD(m, fildes)))) return enotsock();
+   if (CopyFromUserRead(m, size_buf, sockaddr_size_addr, sizeof(size_buf)) ==
+       -1) {
+     return efault();
+@@ -1369,7 +1370,7 @@ static int EmSysGetpeername(struct Machine *m, i32 fildes, i64 aa, i64 asa) {
+ static int EmSysShutdown(struct Machine *m, i32 fildes, i32 how) {
+   (void)m;
+   (void)how;
+-  if (!EmSockFind(fildes)) return enotsock();
++  if (!EmSockFind(HOSTFD(m, fildes))) return enotsock();
+   return 0;
+ }
+ 
+@@ -1382,7 +1383,7 @@ static int EmSysSetsockopt(struct Machine *m, i32 fildes, i32 level,
+   (void)optname;
+   (void)optvaladdr;
+   (void)optvalsize;
+-  if (!EmSockFind(fildes)) return enotsock();
++  if (!EmSockFind(HOSTFD(m, fildes))) return enotsock();
+   return 0;
+ }
+ 
+@@ -1396,7 +1397,7 @@ static int EmSysGetsockopt(struct Machine *m, i32 fildes, i32 level,
+   u32 avail;
+   (void)level;
+   (void)optname;
+-  if (!EmSockFind(fildes)) return enotsock();
++  if (!EmSockFind(HOSTFD(m, fildes))) return enotsock();
+   if (CopyFromUserRead(m, size_buf, optvalsizeaddr, sizeof(size_buf)) == -1) {
+     return efault();
+   }
+@@ -2389,8 +2390,8 @@ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
+ static int SysDup1(struct Machine *m, i32 fildes) {
+   int lim;
+   int oflags;
+-  int newfildes, realfd;
+-  struct Fd *fd;
++  int newfildes, realfd, newrealfd;
++  struct Fd *fd, *fd2;
+   if (fildes < 0)
+     return ebadf();
+   if (!(lim = GetFileDescriptorLimit(m->system)))
+@@ -2398,12 +2399,13 @@ static int SysDup1(struct Machine *m, i32 fildes) {
+   LOCK(&m->system->fds.lock);
+   realfd = GetRealFd(&m->system->fds, fildes);
+   UNLOCK(&m->system->fds.lock);
+-  if ((newfildes = VfsDup(realfd)) != -1) {
+-    if (newfildes >= lim) {
+-      VfsClose(newfildes);
++  if ((newfildes = newrealfd = VfsDup(realfd)) != -1) {
++    LOCK(&m->system->fds.lock);
++    if ((newfildes = LowestFildes(&m->system->fds, 0)) >= lim) {
++      UNLOCK(&m->system->fds.lock);
++      VfsClose(newrealfd);
+       return emfile();
+     }
+-    LOCK(&m->system->fds.lock);
+     // fildes can be a REAL, valid host fd (e.g. 0/1/2, always open on any
+     // real Unix process) that blink's OWN Fd table never registered — under
+     // __EMSCRIPTEN__ that's expected (see Exec()'s comment in blink.c), and
+@@ -2416,15 +2418,8 @@ static int SysDup1(struct Machine *m, i32 fildes) {
+     } else {
+     oflags = fd->oflags & ~O_CLOEXEC;
+     }
+-    // dup() has no target-number constraint, so the fresh host descriptor
+-    // VfsDup() just allocated can serve as both the guest-visible AND real
+-    // host number — AddFd's default (fds.h's realfd comment) is already
+-    // correct here. Divergence is only needed for dup2/dup3/fcntl(F_DUPFD*)
+-    // below, which ARE given a specific target guest number that may not be
+-    // safe to reuse as a real host descriptor (some other concurrently-
+-    // scheduled fiber's independent fd table may have its own, unrelated
+-    // resource sitting at that exact real host number right now).
+-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
++    unassert(fd2 = ForkFd(&m->system->fds, fd, newfildes, oflags));
++    fd2->realfd = newrealfd;
+     UNLOCK(&m->system->fds.lock);
+   }
+   return newfildes;
+@@ -2515,19 +2510,21 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
+ }
+ 
+ static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
+-  struct Fd *fd;
+-  int lim, oflags, newfildes, realfd;
++  struct Fd *fd, *fd2;
++  int lim, oflags, newfildes, realfd, newrealfd;
++  if (minfildes < 0) return einval();
+   if (minfildes >= (lim = GetFileDescriptorLimit(m->system)))
+     return emfile();
+   LOCK(&m->system->fds.lock);
+   realfd = GetRealFd(&m->system->fds, fildes);
+   UNLOCK(&m->system->fds.lock);
+-  if ((newfildes = VfsFcntl(realfd, cmd, minfildes)) != -1) {
+-    if (newfildes >= lim) {
+-      VfsClose(newfildes);
++  if ((newfildes = newrealfd = VfsFcntl(realfd, cmd, kMinBlinkFd)) != -1) {
++    LOCK(&m->system->fds.lock);
++    if ((newfildes = LowestFildes(&m->system->fds, minfildes)) >= lim) {
++      UNLOCK(&m->system->fds.lock);
++      VfsClose(newrealfd);
+       return emfile();
+     }
+-    LOCK(&m->system->fds.lock);
+     // See SysDup1's comment: fildes may be a real, valid host fd (0/1/2 under
+     // __EMSCRIPTEN__) that was never registered in blink's own Fd table.
+     if (!(fd = GetFd(&m->system->fds, fildes))) {
+@@ -2539,8 +2536,8 @@ static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
+     if (cmd == F_DUPFD_CLOEXEC) {
+       oflags |= O_CLOEXEC;
+     }
+-    // No target-number constraint (like SysDup1) — see its comment.
+-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
++    unassert(fd2 = ForkFd(&m->system->fds, fd, newfildes, oflags));
++    fd2->realfd = newrealfd;
+     UNLOCK(&m->system->fds.lock);
+   }
+   return newfildes;
+@@ -3843,7 +3840,7 @@ static i64 SysPread(struct Machine *m, i32 fildes, i64 addr, u64 size,
+   if (size) {
+     InitIovs(&iv);
+     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
+-      RESTARTABLE(rc = VfsPreadv(fildes, iv.p, iv.i, offset));
++      RESTARTABLE(rc = VfsPreadv(HOSTFD(m, fildes), iv.p, iv.i, offset));
+       if (rc != -1)
+         SetWriteAddr(m, addr, rc);
+     }
+@@ -3864,6 +3861,7 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
+   if ((oflags = CheckFdAccess(m, fildes, true, EBADF)) == -1)
+     return -1;
+   if (size) {
++    fildes = HOSTFD(m, fildes);
+     InitIovs(&iv);
+     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
+ #ifndef __linux
+@@ -4064,14 +4062,13 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
+   size_t chunk, maxchunk = 16384;
+ #ifdef __EMSCRIPTEN__
+   {
+-    // This works on host descriptors, which a pipe or a forked process's file
+-    // isn't. Programs copy by themselves when they're told it can't be done.
++    // This works on host descriptors, which a pipe isn't. Programs copy by
++    // themselves when they're told it can't be done.
+     struct Fd *in = GetFd(&m->system->fds, in_fd);
+     struct Fd *out = GetFd(&m->system->fds, out_fd);
+     if (!in || !out)
+       return ebadf();
+-    if (in->pipe_ref || out->pipe_ref || in->realfd != in_fd ||
+-        out->realfd != out_fd)
++    if (in->pipe_ref || out->pipe_ref || in->event || out->event)
+       return einval();
+   }
+ #endif
+@@ -4079,6 +4076,8 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
+     return -1;
+   if (CheckFdAccess(m, in_fd, false, EBADF) == -1)
+     return -1;
++  in_fd = HOSTFD(m, in_fd);
++  out_fd = HOSTFD(m, out_fd);
+   if (offsetaddr && !(offsetp = (u8 *)SchlepRW(m, offsetaddr, 8)))
+     return -1;
+   if (!(buf = (u8 *)AddToFreeList(m, malloc(maxchunk))))
+@@ -4177,7 +4176,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
+     return einval();
+   if (!IsValidMemory(m, addr, size, PROT_WRITE))
+     return -1;
+-  if (VfsFstat(fildes, &st) || !st.st_nlink)
++  if (VfsFstat(fd->realfd, &st) || !st.st_nlink)
+     return enoent();
+   // Real getdents()/getdents64() only requires the fd to actually refer to a
+   // directory (checked here via fstat), NOT that O_DIRECTORY was passed to
+@@ -4187,7 +4186,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
+   // toybox's readdir loop treats the resulting NULL as "empty dir, done"
+   // rather than printing an error, so `ls <dir>` just showed zero entries.
+   if (!S_ISDIR(st.st_mode)) return enotdir();
+-  if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
++  if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->realfd))) {
+     return -1;
+   }
+ #if defined(__APPLE__) && defined(HAVE_SEEKDIR)
+@@ -4223,7 +4222,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
+     type = UnXlatDt(ent->d_type);
+ #else
+     struct stat st;
+-    if (fstatat(fd->fildes, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
++    if (fstatat(fd->realfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) == -1) {
+       LOGF("getdents() fstatat(%d, %s) failed: %s", fd->fildes, ent->d_name,
+            DescribeHostErrno(errno));
+       type = DT_UNKNOWN_LINUX;
+@@ -4329,7 +4328,7 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
+     return eoverflow();
+   if (CheckFdAccess(m, fildes, true, EINVAL) == -1)
+     return -1;
+-  RESTARTABLE(rc = VfsFtruncate(fildes, length));
++  RESTARTABLE(rc = VfsFtruncate(HOSTFD(m, fildes), length));
+   return rc;
+ }
+ 
+@@ -4504,7 +4503,7 @@ static int XlatFchownatFlags(int x) {
+ }
+ 
+ static int SysFchown(struct Machine *m, i32 fildes, u32 uid, u32 gid) {
+-  return VfsFchown(fildes, uid, gid);
++  return VfsFchown(HOSTFD(m, fildes), uid, gid);
+ }
+ 
+ static int SysFchownat(struct Machine *m, i32 dirfd, i64 pathaddr, u32 uid,
+@@ -4627,6 +4626,7 @@ static int CheckSyncable(int fildes) {
+ }
+ 
+ static int SysFsync(struct Machine *m, i32 fildes) {
++  fildes = HOSTFD(m, fildes);
+   if (CheckSyncable(fildes) == -1)
+     return -1;
+ #ifdef F_FULLSYNC
+@@ -4652,6 +4652,7 @@ static int SysFsync(struct Machine *m, i32 fildes) {
+ }
+ 
+ static int SysFdatasync(struct Machine *m, i32 fildes) {
++  fildes = HOSTFD(m, fildes);
+   if (CheckSyncable(fildes) == -1)
+     return -1;
+ #ifdef F_FULLSYNC
+@@ -4712,7 +4713,7 @@ static int XlatLock(int x) {
+ static int SysFlock(struct Machine *m, i32 fd, i32 lock) {
+   if ((lock = XlatLock(lock)) == -1)
+     return -1;
+-  return VfsFlock(fd, lock);
++  return VfsFlock(HOSTFD(m, fd), lock);
+ }
+ 
+ static int SysShutdown(struct Machine *m, i32 fd, i32 how) {
+@@ -4732,7 +4733,7 @@ static int SysMkdir(struct Machine *m, i64 path, i32 mode) {
+ }
+ 
+ static int SysFchmod(struct Machine *m, i32 fd, u32 mode) {
+-  return VfsFchmod(fd, mode);
++  return VfsFchmod(HOSTFD(m, fd), mode);
+ }
+ 
+ static int SysFchmodat(struct Machine *m, i32 dirfd, i64 path, u32 mode) {
+@@ -4750,7 +4751,7 @@ static int SysFchmodat2(struct Machine *m, i32 dirfd, i64 pathaddr, u32 mode,
+   if ((flags & AT_EMPTY_PATH_LINUX) && !*path) {
+     if (dirfd == AT_FDCWD_LINUX)
+       return VfsChmod(AT_FDCWD, ".", mode, 0);
+-    return VfsFchmod(dirfd, mode);
++    return VfsFchmod(HOSTFD(m, dirfd), mode);
+   }
+   if (flags & AT_SYMLINK_NOFOLLOW_LINUX) {
+     // linux doesn't let you change the mode of a symlink, but bsds do
+@@ -4967,23 +4968,23 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
+              cmd == F_SETLKW_LINUX ||  //
+              cmd == F_GETLK_LINUX) {
+     UnlockFd(fd);
+-    return SysFcntlLock(m, fildes, cmd, arg);
++    return SysFcntlLock(m, fd->realfd, cmd, arg);
+ #ifdef F_SETOWN
+   } else if (cmd == F_SETOWN_LINUX) {
+-    rc = VfsFcntl(fd->fildes, F_SETOWN, arg);
++    rc = VfsFcntl(fd->realfd, F_SETOWN, arg);
+ #endif
+ #ifdef F_GETOWN
+   } else if (cmd == F_GETOWN_LINUX) {
+-    rc = VfsFcntl(fd->fildes, F_GETOWN);
++    rc = VfsFcntl(fd->realfd, F_GETOWN);
+ #endif
+ #ifndef DISABLE_NONPOSIX
+ #ifdef HAVE_F_GETOWN_EX
+   } else if (cmd == F_SETOWN_EX_LINUX) {
+-    rc = SysFcntlSetownEx(m, fd->fildes, arg);
++    rc = SysFcntlSetownEx(m, fd->realfd, arg);
+ #endif
+ #ifdef HAVE_F_GETOWN_EX
+   } else if (cmd == F_GETOWN_EX_LINUX) {
+-    rc = SysFcntlGetownEx(m, fd->fildes, arg);
++    rc = SysFcntlGetownEx(m, fd->realfd, arg);
+ #endif
+ #endif
+   } else {
+@@ -6466,7 +6467,7 @@ static int SysUtimensat(struct Machine *m, i32 fd, i64 pathaddr, i64 tvsaddr,
+       LOGF("%s() flags %d not supported", "utimensat(path=null)", flags);
+       return einval();
+     }
+-    return VfsFutime(fd, tsp);
++    return VfsFutime(HOSTFD(m, fd), tsp);
+   }
+ }
+ 
+@@ -6841,7 +6842,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
+                 if (hfds[0].revents & POLLPRI) {
+                   // xnu says regular files have urgent data, linux doesn't
+                   struct stat st;
+-                  if (fstat(fildes, &st) || !S_ISREG(st.st_mode))
++                  if (fstat(fd->realfd, &st) || !S_ISREG(st.st_mode))
+                     ev |= POLLPRI_LINUX;
+                 }
+                 if (hfds[0].revents & POLLOUT)

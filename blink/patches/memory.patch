@@ -1,0 +1,125 @@
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index 3fba168..e6a41d9 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -108,10 +108,31 @@ static u64 TrackHostPage(u8 *ptr) {
+   }
+ }
+ 
++#ifdef __EMSCRIPTEN__
++static size_t g_em_freepages;
++
++size_t EmFreePages(void) {
++  return g_em_freepages;
++}
++
++// The part of a file that goes into a page, and zeros after its end.
++static void EmReadPage(u8 *page, int fd, i64 offset) {
++  ssize_t rc;
++  size_t n = 0;
++  while (n < 4096 && (rc = pread(fd, page + n, 4096 - n, offset + n)) > 0) {
++    n += rc;
++  }
++  memset(page + n, 0, 4096 - n);
++}
++#endif
++
+ void FreeAnonymousPage(struct System *s, u8 *page) {
+   struct HostPage *h;
+   unassert((h = NewHostPage()));
+   LOCK(&g_allocator.lock);
++#ifdef __EMSCRIPTEN__
++  ++g_em_freepages;
++#endif
+   h->page = page;
+   h->next = g_allocator.pages;
+   g_allocator.pages = h;
+@@ -518,6 +539,9 @@ u64 AllocateAnonymousPage(struct System *s) {
+   LOCK(&g_allocator.lock);
+   if ((h = g_allocator.pages)) {
+     g_allocator.pages = h->next;
++#ifdef __EMSCRIPTEN__
++    --g_em_freepages;
++#endif
+     UNLOCK(&g_allocator.lock);
+     page = h->page;
+     FreeHostPage(h);
+@@ -537,6 +561,9 @@ u64 AllocateAnonymousPage(struct System *s) {
+     h->next = g_allocator.pages;
+     g_allocator.pages = h;
+   }
++#ifdef __EMSCRIPTEN__
++  g_em_freepages += n - 1;
++#endif
+   UNLOCK(&g_allocator.lock);
+ Finished:
+   s->rss += 1;
+@@ -1035,6 +1062,15 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
+     flags |= PAGE_HOST | PAGE_MAP;
+     vss_delta += pages;
+     rss_delta += pages;
++#ifdef __EMSCRIPTEN__
++  } else if (fd != -1 && !shared) {
++    // The host's mmap() hands out 64 KB at a time, so asked for one page after
++    // the other it takes 16 times what a program needs. It would only make a
++    // copy anyway, so that's done here, into pages like any other.
++    vss_delta += pages;
++    s->memstat.committed += pages;
++    flags |= PAGE_HOST;
++#endif
+   } else if (fd != -1 || shared) {
+     vss_delta += pages;
+     s->memstat.reserved += pages;
+@@ -1107,6 +1143,14 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
+           }
+           unassert(!(real & ~PAGE_TA));
+           entry = real | flags | PAGE_V;
++#ifdef __EMSCRIPTEN__
++        } else if (flags & PAGE_HOST) {
++          if ((real = AllocateAnonymousPage(s)) == (u64)-1) PanicDueToMmap();
++          real &= PAGE_TA;
++          EmReadPage(FindHostPage(real | PAGE_HOST), fd, offset);
++          entry = real | flags | PAGE_V;
++          offset += 4096;
++#endif
+         } else {
+           entry = flags | PAGE_V;
+         }
+diff --git a/blink/syscall.c b/blink/syscall.c
+index a7d449c..6a0d100 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -981,7 +981,12 @@ static struct Machine *EmForkPrivate(struct Machine *m) {
+     int newreal;
+     if (fd->fildes < 0) continue;
+     if ((newreal = VfsFcntl(fd->realfd, F_DUPFD_CLOEXEC, kMinBlinkFd)) == -1) {
+-      continue;  // best effort, matching EmDupFdsForChild
++      // The host is out of descriptors. A child that lacks some would run on
++      // and lose data, so there's none.
++      UNLOCK(&m->system->fds.lock);
++      EmCloseAllFds(s2);
++      FreeMachine(m2);
++      return 0;
+     }
+     if ((fd2 = ForkFd(&s2->fds, fd, fd->fildes, fd->oflags))) {
+       fd2->realfd = newreal;
+@@ -1007,6 +1012,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
+   // gets a PRIVATE address space and fd table (REAL-FORK.md). Everything
+   // below this branch is the clone(CLONE_VM) path: real threads, and musl's
+   // posix_spawn trampoline, which genuinely do want to share a System.
++  if (!MvlProcMayStart(m)) return eagain();
+   if (!stack && !(flags & CLONE_VM_LINUX)) {
+     if (!(m2 = EmForkPrivate(m))) return eagain();
+     if (MvlSchedSpawnOwnSystem(m2) != 0) {
+@@ -5397,6 +5403,11 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+     UNLOCK(&m->system->exec_lock);
+     return enoexec();
+   }
++  if (!MvlRoomFor(0)) {
++    unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
++    UNLOCK(&m->system->exec_lock);
++    return enomem();
++  }
+   if (m->em_vfork_child) {
+     // vfork child: run the new program in a FRESH machine so it never destroys
+     // the parent memory that vfork() shares with us. The child already applied

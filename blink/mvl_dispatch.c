@@ -194,6 +194,10 @@ bool MvlSchedForEach(MvlSchedVisitor *visit, void *arg) {
   return false;
 }
 
+int MvlSchedCount(void) {
+  return g_mvl_ring_size;
+}
+
 bool MvlSchedIsThread(void) {
   return g_mvl_current && g_mvl_current != &g_mvl_main &&
          !g_mvl_current->is_process;

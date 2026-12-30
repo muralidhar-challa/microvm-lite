@@ -69,12 +69,12 @@ static int MvlEventOpen(struct Machine *m, struct MvlEvent *e, i32 flags) {
     return emfile();
   }
   LOCK(&m->system->fds.lock);
-  fd = AddFd(&m->system->fds, fildes, oflags);
+  fd = AddHostFd(&m->system->fds, fildes, oflags);
   e->refs = 1;
   e->nonblock = !!(flags & O_NDELAY_LINUX);
   fd->event = e;
   UNLOCK(&m->system->fds.lock);
-  return fildes;
+  return fd->fildes;
 }
 
 // ---- eventfd ---------------------------------------------------------------

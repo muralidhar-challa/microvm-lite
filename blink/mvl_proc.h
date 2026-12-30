@@ -59,6 +59,13 @@ int MvlPollFd(struct Fd *fd, struct pollfd *pfd);
 // ---- memory ---------------------------------------------------------------
 // A forked process shares the pages neither side can write to. These count the
 // users of such a page beyond the first.
+// Is there memory for one more program that takes `bytes`? Some is kept back
+// for those that run already, because one that runs out dies on the spot, and
+// may take the whole command along.
+bool MvlRoomFor(size_t bytes);
+// Can `m` fork()? There's a limit like linux has with `ulimit -u`, so that a
+// script that keeps starting itself fails, and not the machine.
+bool MvlProcMayStart(struct Machine *m);
 void MvlPageHold(u64 page);
 bool MvlPageDrop(u64 page);  // true if someone else still uses it
 

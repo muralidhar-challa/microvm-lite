@@ -266,6 +266,8 @@ exactly the class of bug this codebase keeps hitting.
   far as they can tell: jobs, pipelines, `wait`, signals, `timeout` and
   `pthread_create` work. But nothing outlives the command it was started from,
   and `vm.run` can't leave one running (`done:false`).
+- **At most 500 programs at once.** After that, or when memory gets short,
+  `fork()` fails, and a shell says `Cannot fork`. All memory together is 2 GB.
 - **No named pipes, and no job control.** `mkfifo` fails, and `SIGSTOP` and
   friends do nothing.
 - **Host executions serialize.** All guest work runs through one promise chain

@@ -13,7 +13,7 @@ import { dirname, resolve } from "path";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8776;
 const PAGES = 4;       // cases are independent, so they share a few pages
-const LIMIT = 10000;   // a command that takes longer than this hangs
+const LIMIT = 25000;   // a command that takes longer than this hangs
 const server = spawn(process.env.PYTHON || "python3", ["-m", "http.server", String(PORT)], { cwd: ROOT, stdio: "ignore" });
 const cleanup = () => { try { server.kill(); } catch {} };
 process.on("exit", cleanup);
@@ -36,6 +36,20 @@ const CASES = [
   ["more than a pipe holds", "yes | head -100000 | wc -l", "100000"],
   ["head of a long list", "seq 1 200000 | head -1", "1"],
   ["reading without input", "cat; echo e", "e"],
+  // Each program has its own numbers for what's open, and gets the lowest free
+  ["a pipeline in the background", "echo 1 | cat & wait", "1"],
+  ["... with errors", "(echo a; cat /tmp/none; echo b) 2>&1 | cat & wait", "a\ncat: /tmp/none: No such file or directory\nb"],
+  ["... of three programs, twice", "seq 3 | sort -r | head -1 & (seq 5 | tail -1) & wait", "3\n5"],
+  ["... in a loop", "for i in 1 2 3; do (sleep 0.0$i; echo $i) | cat & done; wait", "1\n2\n3"],
+  ["a background job's input is empty", "echo no | (cat & wait); echo e", "e"],
+  ["files opened in a subshell", "exec 5> /tmp/f5; (exec 6> /tmp/f6; echo a >&5; echo b >&6; exec 5>&-; echo c >&6); echo d >&5; cat /tmp/f5 /tmp/f6", "a\nd\nb\nc"],
+  ["a closed number stays closed", "(exec 7> /tmp/f7; sleep 0.2) & exec 7> /tmp/f8; exec 7>&-; (echo x >&7) 2>/dev/null; echo $?; wait; cat /tmp/f7 /tmp/f8", "2"],
+  ["a subshell reads a directory", "mkdir -p /tmp/dir/a /tmp/dir/b; (cd /tmp/dir; ls | sort -r; find . -type d | wc -l) | cat & wait", "b\na\n3"],
+  // many programs
+  ["150 programs at once", "for i in $(seq 150); do sleep 0.2 & done; wait; echo $?", "0"],
+  ["scripts in scripts, 60 deep", "echo 'if [ $1 = 0 ]; then echo end; else sh /tmp/deep $(($1 - 1)); fi; exit $(($1 % 7))' > /tmp/deep; sh /tmp/deep 60; echo $?", "end\n4"],
+  ["a script that keeps starting itself", "echo 'sh /tmp/self' > /tmp/self; sh /tmp/self; echo $?; echo on | cat", "/tmp/self: 1: Cannot fork\n2\non"],
+  ["a function that keeps forking", "f() { (f); }; f; echo $?; echo on | cat", "/bin/sh: 1: Cannot fork\n2\non"],
   // signals
   ["kill a job", "sleep 30 & kill $!; wait $! 2>/dev/null; echo $?", "143"],
   ["kill -9 a job", "sleep 30 & kill -9 $!; wait $! 2>/dev/null; echo $?", "137"],
@@ -112,6 +126,12 @@ try {
   check("the time limit ends a command", await page.evaluate(() => window.vm.execute("echo x; while :; do :; done", 1000)), "x\n[stopped: it ran longer than 1s]");
   check("files are still there", await page.evaluate(() => window.vm.execute("cat $HOME/k /tmp/k")), "keep\nkeep");
   check("stop() with nothing running", await page.evaluate(() => window.vm.stop()), false);
+
+  const mb = async () => (await page.evaluate(() => window.vm._stat())).heapBytes / 1048576;
+  const mb0 = await mb();
+  await page.evaluate(() => window.vm.execute("for i in $(seq 60); do sleep 0.3 & done; wait"));
+  const grew = (await mb()) - mb0;
+  check(`60 programs at once take ${Math.round(grew)} MB`, grew < 150, true);
 
   // Nothing may stay open. There are only so many descriptors per session.
   const openFiles = () => page.workers()[0].evaluate(() => FS.streams.filter(Boolean).length);

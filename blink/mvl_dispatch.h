@@ -83,6 +83,8 @@ bool MvlSchedForEach(MvlSchedVisitor *visit, void *arg);
 
 // True iff the calling fiber is a thread, not its process's first fiber.
 bool MvlSchedIsThread(void);
+// How many processes and threads there are.
+int MvlSchedCount(void);
 
 // True while the vfork-style child `tid` still borrows its parent's memory,
 // i.e. it neither exec'd nor exited yet.
