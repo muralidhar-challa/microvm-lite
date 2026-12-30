@@ -131,6 +131,12 @@ legitimately run for minutes.
 
 - **eager** bundles stage at boot. Add your own **lazy** bundles with `triggers`
   for on-demand loading.
+- **A second shell.** `/bin/sh` is dash: quick, but it only knows POSIX syntax.
+  A lazy bundle with `"shell": true` and a bash-compatible shell as its first
+  file gets the commands that use bash's own syntax (`[[ ]]`, arrays, `<(…)`,
+  `{1..5}` and so on), and scripts that start with `#!/bin/bash`. It's loaded
+  once the VM is ready. Exported variables and the directory carry over between
+  the two within a session.
 - **Add your own tools/skills**: publish them as additional bundles in *your*
   manifest, or push them at runtime — `vm.writeFile("/bin/mytool", bytes, {mode:"0755"})`
   for a binary, `vm.writeFile("/workspace/skills/x.md", text)` for a doc.
@@ -229,6 +235,8 @@ bun test/contract.spec.mjs             # window.vm contract + writeFile-install
 bun test/dist-smoke.spec.mjs           # packaging: cold boot, buildId etag, snapshot
 bun test/pipes-and-numbers.spec.mjs    # pipes look like pipes; decimals print right
 bun test/stress.spec.mjs               # sustained-load soak (ITERS=N)
+bun test/processes.spec.mjs            # waiting, signals, stopping a command
+bun test/two-shells.spec.mjs           # which shell gets a command
 bun test/fiber-selftest.spec.mjs       # scheduler Phase 1: Emscripten Fibers
 bun test/phase2-selftest.spec.mjs      # Phase 2: two Machines, one System
 bun test/phase3-pthread-selftest.spec.mjs  # Phase 3: guest CLONE_THREAD

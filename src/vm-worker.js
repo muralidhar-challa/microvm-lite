@@ -61,6 +61,8 @@ var APPLETS = [
 // eager bundles stage at boot (block ready); lazy bundles stage on the first
 // command whose text matches one of the bundle's trigger tokens (or an explicit
 // vm.loadBundle(name)). The reference build ships dash + toybox.
+// A lazy bundle with `shell: true` holds a bash, as its first file. Commands that
+// use bash's own syntax run in that, and all others in /bin/sh. See needsBash.
 // null → minimal fallback (fetched from BASE/busybox).
 var MANIFEST = null;
 var _bundlePromises = {};   // bundle name → resolved-once staging promise (idempotent)
@@ -466,7 +468,44 @@ async function ensureBundlesFor(cmd) {
   for (var i = 0; i < names.length; i++) { try { await ensureBundle(names[i]); } catch (e) {} }
 }
 
-// Run `cmd` under sh with stdout+stderr captured via a GUEST-LEVEL redirect to
+// ── Two shells ───────────────────────────────────────────────────────────────
+// /bin/sh is small and quick, but it only knows what POSIX says a shell does. A
+// bash is several times slower. So look at the command first. This doesn't have
+// to be exact: a false alarm only costs time, and what it misses runs in sh,
+// which then says what it didn't understand.
+var BASH_WORDS = "declare|typeset|mapfile|readarray|shopt|let|function|select|coproc|source|pushd|popd|dirs|disown|enable|caller|compgen|complete|type\\s+-\\w+|time|echo\\s+-[neE]*[eE]|printf\\s+-v|read\\s+(-r\\s+)?-[a-zA-Z]*[adnNstu]|export\\s+-[fn]|set\\s+(-\\w+\\s+)*-\\w*o\\s+pipefail|trap\\s.*\\s(ERR|DEBUG|RETURN)|wait\\s+-n";
+var BASH_SYNTAX = [
+  new RegExp("(^|[\\n;&|({!]|\\b(if|then|else|elif|while|until|do|time)\\s)\\s*(" + BASH_WORDS + ")(?![\\w=-])"),
+  /(^|[\s;&|({!])(\[\[\s|\(\()/,                        // [[ ... ]]  (( ... ))
+  /<<<|[<>]\(|&>|\|&/,                                  // <<< x  <(cmd)  &> f  |&
+  /\$\(\([^\n]*?(\+\+|--|\*\*|\d#)/,                      // $((i++))  $((2**8))
+  /(^|[\s;&|({])\w+(\[[^\]\n]*\])?(\+=|=\()|(^|[\s;&|({])\w+\[[^\]\s]+\]=/,  // a+=x  a=(...)  a[1]=x
+  /\$\{!|\$\{#?\w+\[|\$\{\w+([,^\/@]|:[^-+=?])/,          // ${!x}  ${a[1]}  ${x^^}  ${x/a/b}  ${x:1:2}
+  /\[\s[^\]\n]*\s==\s/,                                 // [ a == b ]
+  /\$\{?(RANDOM|SECONDS|EPOCH\w+|BASH\w*|PIPESTATUS|FUNCNAME|DIRSTACK|HOSTNAME|OSTYPE|MACHTYPE|E?UID|GROUPS|SHLVL|SRANDOM)\b/,
+];
+var BASH_BRACES = /(^|[^$\\])\{([^\s{}'"]*,[^\s{}'"]*|-?\w+\.\.-?\w+(\.\.-?\d+)?)\}/;  // {a,b}  {1..5}
+function needsBash(cmd) {
+  if (/(^|[^\\$\w])\$'|\bprintf\s[^\n|;]*%q/.test(cmd)) return true;  // $'a\tb'  printf %q
+  // What's in single quotes is for another program, like awk or jq.
+  var text = cmd.replace(/\\'/g, "").replace(/'[^']*'/g, "''");
+  return BASH_SYNTAX.some(function (re) { return re.test(text); }) ||
+    BASH_BRACES.test(text.replace(/"(\\.|[^"\\])*"/g, '""'));
+}
+
+function bashBundle() {
+  var all = (MANIFEST && MANIFEST.bundles) || {};
+  return Object.keys(all).filter(function (n) { return all[n].shell; })[0];
+}
+
+async function shellFor(cmd) {
+  var name = bashBundle();
+  if (!name || !needsBash(cmd)) return "/bin/sh";
+  try { await ensureBundle(name); } catch (e) { return "/bin/sh"; }
+  return MANIFEST.bundles[name].files[0].dest;
+}
+
+// Run `cmd` under a shell with stdout+stderr captured via a GUEST-LEVEL redirect to
 // `capFile` — the shell itself opens the file and redirects the whole command
 // group into it. This is the ONLY reliable capture in the vfork model: aliasing
 // FS.streams[1] to a MEMFS stream (see runExec) is corrupted by the fd
@@ -489,6 +528,7 @@ async function ensureBundlesFor(cmd) {
 async function runShellCapture(cmd, capFile, pidFile, session, timeoutMs) {
   // stdin has to be opened by the guest too, or programs that read it are told
   // it isn't there instead of that it's empty.
+  var shell = await shellFor(cmd);
   var script = (pidFile ? "echo $$ > " + pidFile + "; " : "")
     + "exec < /dev/null > " + capFile + " 2>&1; ";
   if (session) {
@@ -503,11 +543,12 @@ async function runShellCapture(cmd, capFile, pidFile, session, timeoutMs) {
       + "[ -n \"$__c\" ] || __c=" + wd + "; "
       + "cd \"$__c\" 2>/dev/null || cd " + wd + "; "
       + cmd + "\n"
-      + "__rc=$?; export -p > " + sess + ".env; pwd > " + sess + ".cwd; exit $__rc";
+      // Always written by sh, since both shells have to be able to read it.
+      + "__rc=$?; " + (shell === "/bin/sh" ? "export -p" : "/bin/sh -c 'export -p'") + " > " + sess + ".env; pwd > " + sess + ".cwd; exit $__rc";
   } else {
     script += "cd " + HOME + " 2>/dev/null; " + cmd;
   }
-  return runExecQueued(["/bin/sh", "-c", script], timeoutMs);
+  return runExecQueued([shell, "-c", script], timeoutMs);
 }
 
 // ── vm.execute (worker msg "run"): simple string capture ─────────────────────
@@ -637,7 +678,11 @@ self.onmessage = async function (ev) {
     if (MANIFEST && MANIFEST.home) HOME = MANIFEST.home;
     if (msg.home) HOME = msg.home;
     importScripts(BASE + "/blink.js");
-    moduleReadyPromise.then(function () { self.postMessage({ type: "ready", buildId: MANIFEST && MANIFEST.buildId }); });
+    moduleReadyPromise.then(function () {
+      self.postMessage({ type: "ready", buildId: MANIFEST && MANIFEST.buildId });
+      // Nothing waits for the second shell, but scripts may name it (#!/bin/bash).
+      if (bashBundle()) ensureBundle(bashBundle()).catch(function () {});
+    });
     return;
   }
 
