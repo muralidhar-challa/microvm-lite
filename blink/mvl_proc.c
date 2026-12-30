@@ -5,6 +5,8 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -18,6 +20,7 @@
 #include "blink/timespec.h"
 #include "blink/vfs.h"
 #include "mvl_dispatch.h"
+#include "mvl_event.h"
 
 // ---- pipes ----------------------------------------------------------------
 
@@ -27,9 +30,12 @@
 // Once this much was read, it's worth moving what's left to the front.
 #define kPipeTrim (1024 * 1024)
 
+#define SOCK_SEQPACKET_ 5
+
 struct MvlPipeRef *MvlPipeNew(int rfd, int wfd) {
   struct MvlPipeRef *ref;
   if (!(ref = (struct MvlPipeRef *)calloc(1, sizeof(*ref)))) return 0;
+  ref->size = kPipeSize;
   ref->readers = 1;
   ref->writers = 1;
   ref->rfd = fcntl(rfd, F_DUPFD_CLOEXEC, kMinBlinkFd);
@@ -43,24 +49,35 @@ struct MvlPipeRef *MvlPipeNew(int rfd, int wfd) {
   return ref;
 }
 
+static void MvlPipeUnref(struct MvlPipeRef *ref) {
+  ++ref->activity;
+  if (ref->readers || ref->writers) return;
+  close(ref->rfd);
+  close(ref->wfd);
+  free(ref);
+}
+
 void MvlPipeHold(struct Fd *fd) {
+  if (fd->pipe_out) ++fd->pipe_out->writers;
   if (!fd->pipe_ref) return;
   ++*(fd->pipe_is_write ? &fd->pipe_ref->writers : &fd->pipe_ref->readers);
 }
 
 void MvlPipeDrop(struct Fd *fd) {
   struct MvlPipeRef *ref;
+  if ((ref = fd->pipe_out)) {
+    fd->pipe_out = 0;
+    --ref->writers;
+    MvlPipeUnref(ref);
+  }
   if (!(ref = fd->pipe_ref)) return;
   fd->pipe_ref = 0;
   --*(fd->pipe_is_write ? &ref->writers : &ref->readers);
-  if (!ref->readers && !ref->writers) {
-    close(ref->rfd);
-    close(ref->wfd);
-    free(ref);
-  }
+  MvlPipeUnref(ref);
 }
 
 void MvlPipeSetNonblock(struct Fd *fd, bool nonblock) {
+  if (fd->pipe_out) fd->pipe_out->wnonblock = nonblock;
   if (!fd->pipe_ref) return;
   if (fd->pipe_is_write) {
     fd->pipe_ref->wnonblock = nonblock;
@@ -73,8 +90,28 @@ static off_t MvlPipePending(struct MvlPipeRef *ref) {
   return lseek(ref->wfd, 0, SEEK_CUR) - lseek(ref->rfd, 0, SEEK_CUR);
 }
 
+int MvlPipeSize(struct Fd *fd, int size) {
+  int n = 4096;
+  if (!fd->pipe_ref) return ebadf();
+  if (size < 0) return einval();
+  if (size) {
+    while (n < size && n < (1 << 30)) n *= 2;
+    if (MvlPipePending(fd->pipe_ref) > n) {
+      errno = EBUSY;
+      return -1;
+    }
+    fd->pipe_ref->size = n;
+  }
+  return fd->pipe_ref->size;
+}
+
+void MvlPipeWrote(struct Fd *fd) {
+  ++(fd->pipe_out ? fd->pipe_out : fd->pipe_ref)->activity;
+}
+
 void MvlPipeTrim(struct MvlPipeRef *ref) {
   char *rest = 0;
+  ++ref->activity;
   off_t at = lseek(ref->rfd, 0, SEEK_CUR);
   off_t left = lseek(ref->wfd, 0, SEEK_CUR) - at;
   if (at < (left ? kPipeTrim : kPipeSize)) return;
@@ -93,7 +130,7 @@ void MvlPipeTrim(struct MvlPipeRef *ref) {
   free(rest);
 }
 
-int MvlPipeWait(struct Machine *m, int fildes) {
+int MvlPipeWait(struct Machine *m, int fildes, bool writing) {
   struct Fd *fd;
   bool waited = false;
   struct MvlPipeRef *ref;
@@ -102,12 +139,13 @@ int MvlPipeWait(struct Machine *m, int fildes) {
     if (!(fd = GetFd(&m->system->fds, fildes)) || !(ref = fd->pipe_ref)) {
       return ebadf();
     }
-    if (fd->pipe_is_write) {
+    if (writing && fd->pipe_out) ref = fd->pipe_out;
+    if (writing) {
       if (!ref->readers) {
         errno = EPIPE;
         return -1;
       }
-      if (MvlPipePending(ref) < kPipeSize) return 1;
+      if (MvlPipePending(ref) < ref->size) return 1;
       if (ref->wnonblock) return eagain();
     } else {
       if (MvlPipePending(ref) > 0) return 1;
@@ -119,7 +157,7 @@ int MvlPipeWait(struct Machine *m, int fildes) {
       // Every process is waiting for another one. That would hang for good on
       // a real system, so let this one go on instead: a reader sees the end of
       // the file, and a writer writes more than would normally fit.
-      return fd->pipe_is_write;
+      return writing;
     }
   }
 }
@@ -127,12 +165,24 @@ int MvlPipeWait(struct Machine *m, int fildes) {
 int MvlPollFd(struct Fd *fd, struct pollfd *pfd) {
   int rc, fildes;
   struct MvlPipeRef *ref;
+  if (fd->event) {
+    pfd->revents = MvlEventPoll(fd) & pfd->events;
+    return !!pfd->revents;
+  }
   if ((ref = fd->pipe_ref)) {
     pfd->revents = 0;
+    if (fd->pipe_out) {
+      if (!fd->pipe_out->readers) {
+        pfd->revents |= POLLHUP;
+      } else if ((pfd->events & POLLOUT) &&
+                 MvlPipePending(fd->pipe_out) < fd->pipe_out->size) {
+        pfd->revents |= POLLOUT;
+      }
+    }
     if (fd->pipe_is_write) {
       if (!ref->readers) {
         pfd->revents |= POLLERR;
-      } else if ((pfd->events & POLLOUT) && MvlPipePending(ref) < kPipeSize) {
+      } else if ((pfd->events & POLLOUT) && MvlPipePending(ref) < ref->size) {
         pfd->revents |= POLLOUT;
       }
     } else {
@@ -148,6 +198,68 @@ int MvlPollFd(struct Fd *fd, struct pollfd *pfd) {
   rc = VfsPoll(pfd, 1, 0);
   pfd->fd = fildes;
   return rc;
+}
+
+u64 MvlFdActivity(struct Fd *fd) {
+  if (fd->event) return MvlEventActivity(fd);
+  if (!fd->pipe_ref) return 0;
+  return fd->pipe_ref->activity + (fd->pipe_out ? fd->pipe_out->activity : 0);
+}
+
+// The unlinked temp file behind a pipe, open for writing and for reading.
+static int MvlPipeFiles(int *rfd, int *wfd) {
+  char path[] = "/tmp/.blinkpipeXXXXXX";
+  if ((*wfd = mkstemp(path)) == -1) return -1;
+  *rfd = open(path, O_RDONLY);
+  unlink(path);
+  if (*rfd != -1) return 0;
+  close(*wfd);
+  return -1;
+}
+
+int MvlSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
+                  i64 addr) {
+  int i, wfd, rfds[2];
+  u8 fds_linux[2][4];
+  struct Fd *fds[2];
+  struct MvlPipeRef *refs[2];
+  int oflags = O_RDWR;
+  if (type & SOCK_CLOEXEC_LINUX) oflags |= O_CLOEXEC;
+  if (type & SOCK_NONBLOCK_LINUX) oflags |= O_NDELAY;
+  if (family != AF_UNIX_LINUX) return eafnosupport();
+  // SOCK_SEQPACKET would keep messages apart, which this doesn't. Rust uses it
+  // to start programs, and only ever sends one.
+  type &= ~(SOCK_CLOEXEC_LINUX | SOCK_NONBLOCK_LINUX);
+  if (type != SOCK_STREAM_LINUX && type != SOCK_SEQPACKET_) {
+    return einval();
+  }
+  if (!IsValidMemory(m, addr, sizeof(fds_linux), PROT_WRITE)) return efault();
+  for (i = 0; i < 2; ++i) {
+    refs[i] = 0;
+    if (!MvlPipeFiles(rfds + i, &wfd)) {
+      if (!(refs[i] = MvlPipeNew(rfds[i], wfd))) close(rfds[i]);
+      close(wfd);
+    }
+    if (refs[i]) continue;
+    if (i) {
+      close(rfds[0]);
+      refs[0]->readers = refs[0]->writers = 0;
+      MvlPipeUnref(refs[0]);
+    }
+    return emfile();
+  }
+  LOCK(&m->system->fds.lock);
+  for (i = 0; i < 2; ++i) {
+    unassert(fds[i] = AddFd(&m->system->fds, rfds[i], oflags));
+    fds[i]->socktype = SOCK_STREAM;
+    fds[i]->pipe_ref = refs[i];
+    fds[i]->pipe_out = refs[!i];
+    MvlPipeSetNonblock(fds[i], !!(oflags & O_NDELAY));
+    Write32(fds_linux[i], rfds[i]);
+  }
+  UNLOCK(&m->system->fds.lock);
+  unassert(!CopyToUserWrite(m, addr, fds_linux, sizeof(fds_linux)));
+  return 0;
 }
 
 // ---- memory ---------------------------------------------------------------
@@ -306,7 +418,10 @@ static bool MvlChildVisitor(struct Machine *m, bool is_thread, void *arg) {
          (!want[1] || MvlProcPid(m) == want[1]);
 }
 
-int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus) {
+// `keep` leaves the status there for the next one who asks. Without `exited`
+// the caller only wants to hear of children that stopped, which none ever does.
+static int MvlWait(struct Machine *m, int pid, bool nohang, bool exited,
+                   bool keep, int *wstatus) {
   int i, found;
   bool waited = false;
   int want[2] = {MvlProcPid(m), MAX(pid, 0)};
@@ -314,8 +429,10 @@ int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus) {
     for (i = 0; i < g_zombies.n; ++i) {
       if (g_zombies.p[i].ppid == want[0] &&
           (!want[1] || g_zombies.p[i].pid == want[1])) {
+        if (!exited) return 0;
         found = g_zombies.p[i].pid;
         *wstatus = g_zombies.p[i].wstatus;
+        if (keep) return found;
         memmove(g_zombies.p + i, g_zombies.p + i + 1,
                 (--g_zombies.n - i) * sizeof(*g_zombies.p));
         return found;
@@ -326,6 +443,33 @@ int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus) {
     if (CheckInterrupt(m, true)) return eintr();
     MvlSchedWait(&waited, GetMaxTime(), false);
   }
+}
+
+int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus) {
+  return MvlWait(m, pid, nohang, true, false, wstatus);
+}
+
+int EmSysWaitid(struct Machine *m, i32 type, i32 id, i64 info, i32 options,
+                i64 rusage) {
+  enum { kAll, kPid };
+  enum { kNohang = 1, kExited = 4, kNowait = 0x01000000 };
+  int rc, status = 0;
+  struct siginfo_linux si;
+  if (type != kAll && type != kPid) return einval();
+  if ((rc = MvlWait(m, type == kPid ? id : 0, !!(options & kNohang),
+                    !!(options & kExited), !!(options & kNowait), &status)) ==
+      -1) {
+    return -1;
+  }
+  if (!info) return 0;
+  memset(&si, 0, sizeof(si));
+  if (rc) {
+    Write32(si.signo, SIGCHLD_LINUX);
+    Write32(si.code, status & 127 ? 2 : 1);  // CLD_KILLED or CLD_EXITED
+    Write32(si.pid, rc);
+    Write32(si.status, status & 127 ? status & 127 : status >> 8 & 255);
+  }
+  return CopyToUserWrite(m, info, &si, sizeof(si));
 }
 
 // ---- signals --------------------------------------------------------------

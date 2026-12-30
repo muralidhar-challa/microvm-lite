@@ -1,0 +1,271 @@
+diff --git a/blink/close.c b/blink/close.c
+index 43869a4..6ddcb3d 100644
+--- a/blink/close.c
++++ b/blink/close.c
+@@ -32,6 +32,7 @@
+ #include "thread.h"
+ #include "vfs.h"
+ #ifdef __EMSCRIPTEN__
++#include "mvl_event.h"
+ #include "mvl_proc.h"
+ #endif
+ 
+@@ -44,6 +45,7 @@ static int CloseFd(struct Fd *fd) {
+   EmSockOnClose(fd->fildes);
+   // Same coverage, for the count of a pipe's open ends.
+   MvlPipeDrop(fd);
++  MvlEventDrop(fd);
+ #endif
+   if (fd->dirstream) {
+     rc = VfsClosedir(fd->dirstream);
+diff --git a/blink/fds.c b/blink/fds.c
+index 3368eb8..1483cec 100644
+--- a/blink/fds.c
++++ b/blink/fds.c
+@@ -34,6 +34,7 @@
+ #include "thread.h"
+ #include "vfs.h"
+ #ifdef __EMSCRIPTEN__
++#include "mvl_event.h"
+ #include "mvl_proc.h"
+ #endif
+ 
+@@ -76,8 +77,10 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
+       // wait out before concluding real EOF. See fds.h's MvlPipeRef comment.
+       if ((fd2->pipe_ref = fd->pipe_ref)) {
+         fd2->pipe_is_write = fd->pipe_is_write;
++        fd2->pipe_out = fd->pipe_out;
+         MvlPipeHold(fd2);
+       }
++      if ((fd2->event = fd->event)) MvlEventHold(fd2);
+     }
+   }
+   return fd2;
+diff --git a/blink/fds.h b/blink/fds.h
+index 021cd76..acccbe0 100644
+--- a/blink/fds.h
++++ b/blink/fds.h
+@@ -26,6 +26,7 @@ struct winsize;
+ // same time as their parent. So each pipe counts its open ends, over all
+ // processes. See mvl_proc.h.
+ struct MvlPipeRef;
++struct MvlEvent;
+ 
+ struct FdCb {
+   int (*close)(int);
+@@ -72,6 +73,9 @@ struct Fd {
+   char *path;
+   struct MvlPipeRef *pipe_ref;  // NULL unless one end of a file-backed pipe
+   bool pipe_is_write;           // meaningful only when pipe_ref != NULL
++  struct MvlPipeRef *pipe_out;  // socketpair(): what's written goes here, and
++                                // pipe_ref is the other direction
++  struct MvlEvent *event;       // NULL unless an eventfd or an epoll
+   union {
+     struct sockaddr sa;
+     struct sockaddr_in sin;
+diff --git a/blink/machine.h b/blink/machine.h
+index fa8e101..4c6ec7c 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -503,6 +503,7 @@ struct Machine {               //
+   bool em_own_system;
+   int em_ppid;  // process that forked us. See mvl_proc.h for these
+   int em_pgid;  // process group, or 0 for the one the command started with
++  const void *em_futex;  // the word it waits on in futex(), until it gets woken
+   int em_chld_pid;  // what the next SIGCHLD is about
+   int em_chld_code;
+   int em_chld_status;
+diff --git a/blink/syscall.c b/blink/syscall.c
+index 9915025..b921de3 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -92,6 +92,7 @@ extern FILE *g_mvldbg;
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+ #include "mvl_dispatch.h"
++#include "mvl_event.h"
+ #include "mvl_proc.h"
+ #endif
+ 
+@@ -318,6 +319,9 @@ static struct Futex *FindFutex(struct Machine *m, i64 addr) {
+ static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
+   int rc;
+   struct Futex *f;
++#ifdef __EMSCRIPTEN__
++  return MvlFutexWake(m, uaddr, count);
++#endif
+   if (!count)
+     return 0;
+   LOCK(&g_bus->futexes.lock);
+@@ -1273,12 +1277,17 @@ static int EmSysConnect(struct Machine *m, i32 fildes, i64 sockaddr_addr,
+ static i64 SysRead(struct Machine *, i32, i64, u64);
+ static i64 SysWrite(struct Machine *, i32, i64, u64);
+ 
++static bool EmIsSocketpair(struct Machine *m, i32 fildes) {
++  struct Fd *fd = GetFd(&m->system->fds, fildes);
++  return fd && fd->pipe_out;
++}
++
+ static i64 EmSysSendto(struct Machine *m, i32 fildes, i64 bufaddr, u64 buflen,
+                        i32 flags, i64 sockaddr_addr, i32 sockaddr_size) {
+   (void)flags;  // MSG_NOSIGNAL et al are meaningless here
+   (void)sockaddr_addr;
+   (void)sockaddr_size;
+-  if (!EmSockFind(fildes)) return enotsock();
++  if (!EmSockFind(fildes) && !EmIsSocketpair(m, fildes)) return enotsock();
+   return SysWrite(m, fildes, bufaddr, buflen);
+ }
+ 
+@@ -1288,10 +1297,38 @@ static i64 EmSysRecvfrom(struct Machine *m, i32 fildes, i64 bufaddr,
+   (void)flags;
+   (void)sockaddr_addr;
+   (void)sockaddr_size_addr;
+-  if (!EmSockFind(fildes)) return enotsock();
++  if (!EmSockFind(fildes) && !EmIsSocketpair(m, fildes)) return enotsock();
+   return SysRead(m, fildes, bufaddr, buflen);  // SysRead triggers the fetch
+ }
+ 
++// For socketpair(). Data goes through like in read() and write(), and nothing
++// can go along with it: no descriptors, and no credentials.
++static i64 SysReadv(struct Machine *, i32, i64, u32);
++static i64 SysWritev(struct Machine *, i32, i64, u32);
++
++static i64 EmSysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
++  const struct msghdr_linux *gm;
++  if (!EmIsSocketpair(m, fildes)) return enotsock();
++  if (!(gm = (const struct msghdr_linux *)SchlepR(m, msgaddr, sizeof(*gm))))
++    return -1;
++  if (Read64(gm->controllen)) return enotsup();
++  return SysWritev(m, fildes, Read64(gm->iov), Read64(gm->iovlen));
++}
++
++static i64 EmSysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
++  i64 rc;
++  struct msghdr_linux gm;
++  if (!EmIsSocketpair(m, fildes)) return enotsock();
++  if (CopyFromUserRead(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
++  if ((rc = SysReadv(m, fildes, Read64(gm.iov), Read64(gm.iovlen))) != -1) {
++    Write32(gm.namelen, 0);
++    Write64(gm.controllen, 0);
++    Write32(gm.flags, 0);
++    if (CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) == -1) return -1;
++  }
++  return rc;
++}
++
+ static int EmSockName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
+                       i64 sockaddr_size_addr, bool peer) {
+   struct EmSock *s;
+@@ -3677,11 +3714,13 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+   if ((oflags & O_ACCMODE) == O_WRONLY)
+     return ebadf();
+ #ifdef __EMSCRIPTEN__
++  if (fd->event)
++    return MvlEventRead(m, fildes, addr, size);
+   if (size && !fd->pipe_ref && EmWaitForInput(m, fd) == -1)
+     return -1;
+ #endif
+ #ifdef __EMSCRIPTEN__
+-  if (size && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
++  if (size && fd->pipe_ref && (rc = MvlPipeWait(m, fildes, false)) != 1)
+     return rc;
+ #endif
+   if (size) {
+@@ -3737,8 +3776,15 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
+   if ((oflags & O_ACCMODE) == O_RDONLY)
+     return ebadf();
+ #ifdef __EMSCRIPTEN__
+-  if (size && fd->pipe_ref && MvlPipeWait(m, fildes) == -1)
+-    return HandleSigpipe(m, -1, 0);
++  if (fd->event)
++    return MvlEventWrite(m, fildes, addr, size);
++  if (size && fd->pipe_ref) {
++    if (MvlPipeWait(m, fildes, true) == -1)
++      return HandleSigpipe(m, -1, 0);
++    if (fd->pipe_out)
++      realfd = fd->pipe_out->wfd;
++    MvlPipeWrote(fd);
++  }
+ #endif
+   if (size) {
+     InitIovs(&iv);
+@@ -3883,7 +3929,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+     return -1;
+ #endif
+ #ifdef __EMSCRIPTEN__
+-  if (iovlen && offset == -1 && fd->pipe_ref && (rc = MvlPipeWait(m, fildes)) != 1)
++  if (iovlen && offset == -1 && fd->pipe_ref && (rc = MvlPipeWait(m, fildes, false)) != 1)
+     return rc;
+ #endif
+   if (iovlen) {
+@@ -3947,8 +3993,13 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
+   if ((oflags & O_ACCMODE) == O_RDONLY)
+     return ebadf();
+ #ifdef __EMSCRIPTEN__
+-  if (iovlen && offset == -1 && fd->pipe_ref && MvlPipeWait(m, fildes) == -1)
+-    return HandleSigpipe(m, -1, 0);
++  if (iovlen && offset == -1 && fd->pipe_ref) {
++    if (MvlPipeWait(m, fildes, true) == -1)
++      return HandleSigpipe(m, -1, 0);
++    if (fd->pipe_out)
++      realfd = fd->pipe_out->wfd;
++    MvlPipeWrote(fd);
++  }
+ #endif
+   if (iovlen) {
+     InitIovs(&iv);
+@@ -4330,7 +4381,7 @@ static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
+ #ifdef __EMSCRIPTEN__
+     // A pipe is a temp file here (SysPipe2). Report what it stands in for.
+     if (is_pipe) {
+-      st.st_mode = S_IFIFO | 0600;
++      st.st_mode = (f->pipe_out ? S_IFSOCK : S_IFIFO) | 0600;
+       st.st_size = 0;
+     }
+ #endif
+@@ -4900,11 +4951,16 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
+       fd->oflags |= fl;
+ #ifdef __EMSCRIPTEN__
+       MvlPipeSetNonblock(fd, !!(arg & O_NDELAY_LINUX));
++      MvlEventSetNonblock(fd, !!(arg & O_NDELAY_LINUX));
+ #endif
+       rc = 0;
+     } else {
+       rc = -1;
+     }
++#ifdef __EMSCRIPTEN__
++  } else if (cmd == 1031 || cmd == 1032) {  // F_SETPIPE_SZ and F_GETPIPE_SZ
++    rc = cmd == 1032 ? MvlPipeSize(fd, 0) : MvlPipeSize(fd, arg > 0 ? arg : 1);
++#endif
+   } else if (cmd == F_SETLK_LINUX ||   //
+              cmd == F_SETLKW_LINUX ||  //
+              cmd == F_GETLK_LINUX) {
+@@ -7809,6 +7865,18 @@ void OpSyscall(P) {
+     SYSCALL(3, 0x034, "getpeername", EmSysGetpeername, STRACE_GETPEERNAME);
+     SYSCALL(5, 0x036, "setsockopt", EmSysSetsockopt, STRACE_5);
+     SYSCALL(5, 0x037, "getsockopt", EmSysGetsockopt, STRACE_5);
++    SYSCALL(4, 0x035, "socketpair", MvlSocketpair, STRACE_SOCKETPAIR);
++    SYSCALL(3, 0x02E, "sendmsg", EmSysSendmsg, STRACE_3);
++    SYSCALL(3, 0x02F, "recvmsg", EmSysRecvmsg, STRACE_3);
++    SYSCALL(6, 0x0CA, "futex", EmSysFutex, STRACE_FUTEX);
++    SYSCALL(5, 0x0F7, "waitid", EmSysWaitid, STRACE_5);
++    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
++    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
++    SYSCALL(1, 0x0D5, "epoll_create", EmSysEpollCreate, STRACE_1);
++    SYSCALL(1, 0x123, "epoll_create1", EmSysEpollCreate1, STRACE_1);
++    SYSCALL(4, 0x0E9, "epoll_ctl", EmSysEpollCtl, STRACE_4);
++    SYSCALL(4, 0x0E8, "epoll_wait", EmSysEpollWait, STRACE_4);
++    SYSCALL(6, 0x119, "epoll_pwait", EmSysEpollPwait, STRACE_6);
+ #endif /* virtual sockets */
+ #ifdef HAVE_FORK
+     SYSCALL(0, 0x039, "fork", SysFork, STRACE_FORK);
+@@ -7830,7 +7898,9 @@ void OpSyscall(P) {
+     SYSCALL(2, 0x0C8, "tkill", SysTkill, STRACE_TKILL);
+     SYSCALL(3, 0x0EA, "tgkill", SysTgkill, STRACE_3);
+     SYSCALL(3, 0x03B, "execve", SysExecve, STRACE_3);
++#ifndef __EMSCRIPTEN__
+     SYSCALL(4, 0x035, "socketpair", SysSocketpair, STRACE_SOCKETPAIR);
++#endif
+     SYSCALL(2, 0x111, "set_robust_list", SysSetRobustList, STRACE_2);
+     SYSCALL(3, 0x112, "get_robust_list", SysGetRobustList, STRACE_3);
+     SYSCALL(2, 0x08C, "getpriority", SysGetpriority, STRACE_2);

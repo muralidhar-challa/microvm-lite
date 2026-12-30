@@ -57,6 +57,9 @@ fi
 # count on. And no page locks: only one thing runs at a time here, so waiting for
 # one to be released never ended.
 #
+# event-loops.patch: what programs built around an event loop need (Rust's tokio,
+# for one): threads that really sleep in futex(), epoll, eventfd, socketpair and
+# waitid. The code is in mvl_event.c and mvl_proc.c.
 #
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
@@ -80,6 +83,7 @@ cp "$BLINK_DIR/shell.html" "$SRC_DIR/blink/blink-shell.html"
 # SysFutexWait in blink-wasm.patch's syscall.c route through it; Actor()'s
 # loop in machine.c calls MvlSchedTick every few thousand instructions).
 # mvl_proc.c: pipes, exit statuses, signals, process groups and alarms.
+# mvl_event.c: eventfd, epoll and futex.
 # ── 4. Build blink.js + blink.wasm ───────────────────────────────────────────
 echo "[4/6] Building blink WASM..."
 mkdir -p "$OUT_DIR"
@@ -102,6 +106,7 @@ emcc \
   "$BLINK_DIR/mvl_sched_phase2_test.c" \
   "$BLINK_DIR/mvl_dispatch.c" \
   "$BLINK_DIR/mvl_proc.c" \
+  "$BLINK_DIR/mvl_event.c" \
   -I. -I"$BLINK_DIR" \
   -o "$OUT_DIR/blink.js" \
   -DNDEBUG \

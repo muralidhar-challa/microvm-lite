@@ -23,6 +23,8 @@ struct MvlPipeRef {
   int wfd;
   bool rnonblock;
   bool wnonblock;
+  int size;      // how much it holds before a writer has to wait
+  u64 activity;  // goes up when data moves, for edge-triggered epoll
 };
 
 struct MvlPipeRef *MvlPipeNew(int rfd, int wfd);
@@ -30,12 +32,26 @@ void MvlPipeHold(struct Fd *fd);  // fd is one more reference to its end
 void MvlPipeDrop(struct Fd *fd);  // fd is about to go away
 void MvlPipeSetNonblock(struct Fd *fd, bool nonblock);
 
-// Waits until `fildes`, one end of a pipe, can make progress. Returns 1 if it
-// can, 0 for end of file, or -1 w/ errno (EPIPE, EAGAIN, EINTR).
-int MvlPipeWait(struct Machine *m, int fildes);
+// Waits until `fildes`, one end of a pipe, can be read from or written to.
+// Returns 1 if it can, 0 for end of file, or -1 w/ errno (EPIPE, EAGAIN,
+// EINTR).
+int MvlPipeWait(struct Machine *m, int fildes, bool writing);
 
 // Call after reading. Gives back the memory of data that was read already.
 void MvlPipeTrim(struct MvlPipeRef *ref);
+
+// fcntl(F_SETPIPE_SZ), or with 0 F_GETPIPE_SZ.
+int MvlPipeSize(struct Fd *fd, int size);
+
+// Call after writing.
+void MvlPipeWrote(struct Fd *fd);
+
+// Two connected descriptors, made of a pipe for each direction.
+int MvlSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
+                  i64 addr);
+
+// Changes each time something happens to `fd`, for edge-triggered epoll.
+u64 MvlFdActivity(struct Fd *fd);
 
 // poll() for one descriptor, pipe or not. Never blocks. Returns 0 or 1.
 int MvlPollFd(struct Fd *fd, struct pollfd *pfd);
@@ -64,6 +80,8 @@ void MvlProcExitFromThread(struct Machine *m, int rc);
 
 // wait4(): returns pid, 0 if WNOHANG and none is done yet, or -1 w/ errno.
 int MvlProcWait(struct Machine *m, int pid, bool nohang, int *wstatus);
+int EmSysWaitid(struct Machine *m, i32 type, i32 id, i64 info, i32 options,
+                i64 rusage);
 
 int MvlProcKill(struct Machine *m, int pid, int sig);
 int MvlProcTkill(struct Machine *m, int tid, int sig);
