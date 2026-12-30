@@ -184,7 +184,7 @@ x86_64-linux-musl-strip toybox
 cp toybox "$OUT_DIR/toybox"
 
 # Its filters again, as WebAssembly.
-bash "$DIR/native/build-toybox.sh" "$TOYBOX_DIR" "$OUT_DIR/toybox.wasm" > "$OUT_DIR/toybox.names"
+bash "$REPO_ROOT/native/build-toybox.sh" "$TOYBOX_DIR" "$OUT_DIR/toybox.wasm" > "$OUT_DIR/toybox.names"
 
 # ── Copy static assets ───────────────────────────────────────────────────────
 cp "$BLINK_DIR"/assets/* "$OUT_DIR/"
