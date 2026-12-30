@@ -1,0 +1,68 @@
+diff --git a/blink/machine.c b/blink/machine.c
+index ed9c361..dc3fe08 100644
+--- a/blink/machine.c
++++ b/blink/machine.c
+@@ -56,6 +56,7 @@
+ 
+ #ifdef __EMSCRIPTEN__
+ #include "mvl_dispatch.h"
++#include "mvl_native.h"
+ #endif
+ 
+ _Thread_local siginfo_t g_siginfo;
+@@ -2535,6 +2536,7 @@ static dontinline struct MvlInsn *RunInstructions(struct Machine *m,
+ // Runs the guest for a while. `left` is what the last call returned.
+ unsigned RunGuest(struct Machine *m, unsigned left) {
+   struct MvlInsn *e;
++  if (UNLIKELY(m->em_native)) MvlNativeRun(m);
+   if ((e = RunInstructions(m, &left))) {
+     OpSyscall(m, e->rde, e->disp, e->uimm0);
+     m->oplen = 0;
+diff --git a/blink/machine.h b/blink/machine.h
+index 4c6ec7c..0323c5f 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -504,6 +504,7 @@ struct Machine {               //
+   int em_ppid;  // process that forked us. See mvl_proc.h for these
+   int em_pgid;  // process group, or 0 for the one the command started with
+   const void *em_futex;  // the word it waits on in futex(), until it gets woken
++  int em_native;  // the WebAssembly copy of the program to run, or 0
+   int em_chld_pid;  // what the next SIGCHLD is about
+   int em_chld_code;
+   int em_chld_status;
+diff --git a/blink/syscall.c b/blink/syscall.c
+index b921de3..4219d4b 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -93,6 +93,7 @@ extern FILE *g_mvldbg;
+ #include <emscripten.h>
+ #include "mvl_dispatch.h"
+ #include "mvl_event.h"
++#include "mvl_native.h"
+ #include "mvl_proc.h"
+ #endif
+ 
+@@ -626,6 +627,7 @@ void em_reset_children(void);
+ void em_reset_children(void) {
+   MvlSchedReset();
+   MvlProcReset();
++  MvlNativeReset();
+ }
+ 
+ // Asks the running command to end. The host may call this at any time.
+@@ -5433,6 +5435,7 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+     m->system->fds.list = 0;
+     MvlSchedEndFds(true);
+     LoadProgram(m2, prog, prog, argv, envp, NULL);
++    MvlNativeFind(m2, prog, argv);
+     status = RunMachineUntilExit(m2);
+     MvlSchedDropThreads(m2->system);
+     EmCloseAllFds(m2->system);
+@@ -5469,6 +5472,7 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+   }
+   unassert(!FreeVirtual(m->system, -0x800000000000, 0x1000000000000));
+   LoadProgram(m, prog, prog, argv, envp, NULL);
++  MvlNativeFind(m, prog, argv);
+   unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
+   UNLOCK(&m->system->exec_lock);
+   return 0;  // never observed: the interpreter resumes at the new m->ip

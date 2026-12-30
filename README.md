@@ -131,6 +131,15 @@ legitimately run for minutes.
 
 - **eager** bundles stage at boot. Add your own **lazy** bundles with `triggers`
   for on-demand loading.
+- **Fast copies.** The emulator costs a factor of 20 to 50 for programs that
+  compute. A file with `"native": "bin/x.wasm"` also exists as WebAssembly, and
+  that runs in its place, in the same process: same arguments, files, pipes,
+  signals and exit status. `{"url": …, "names": […]}` does it for some applets
+  only. The reference build has toybox's filters (`sort`, `grep`, `sed` and so
+  on). `native/build.sh` builds a C program that way. It can start others with
+  `system()` and `popen()`, but has no `fork()`, no threads and no signal
+  handlers, and about 1,000 levels of recursion. If the copy isn't loaded yet or
+  can't start, the x86 program runs.
 - **A second shell.** `/bin/sh` is dash: quick, but it only knows POSIX syntax.
   A lazy bundle with `"shell": true` and a bash-compatible shell as its first
   file gets the commands that use bash's own syntax (`[[ ]]`, arrays, `<(…)`,
@@ -236,6 +245,7 @@ bun test/dist-smoke.spec.mjs           # packaging: cold boot, buildId etag, sna
 bun test/pipes-and-numbers.spec.mjs    # pipes look like pipes; decimals print right
 bun test/stress.spec.mjs               # sustained-load soak (ITERS=N)
 bun test/processes.spec.mjs            # waiting, signals, stopping a command
+bun test/native.spec.mjs               # the WebAssembly copies do what the x86 programs do
 bun test/two-shells.spec.mjs           # which shell gets a command
 bun test/fiber-selftest.spec.mjs       # scheduler Phase 1: Emscripten Fibers
 bun test/phase2-selftest.spec.mjs      # Phase 2: two Machines, one System

@@ -41,13 +41,14 @@ cp -L "$ASSETS/xterm-addon-fit.min.js" "$OUT/xterm-addon-fit.min.js"
 cp -L "$ASSETS/xterm.css" "$OUT/xterm.css"
 cp -L "$WASM/dash"   "$OUT/bin/dash"         # BSD-3-Clause /bin/sh
 cp -L "$WASM/toybox"  "$OUT/bin/toybox"       # 0BSD coreutils
+cp -L "$WASM/toybox.wasm" "$OUT/bin/toybox.wasm"   # its filters, much faster
 
 echo "[3/3] Hash + emit manifest.json"
 DASH_APPLETS='["sh","bash"]'
 TOYBOX_APPLETS='["ls","cat","sed","awk","grep","egrep","fgrep","find","head","tail","cp","mv","rm","mkdir","rmdir","touch","echo","printf","wc","sort","uniq","cut","tr","xargs","env","pwd","id","wget","chmod","stat","du","df","diff","md5sum","sha256sum","tar","gzip","gunzip","base64","sleep","seq","yes","date","sync","kill","true","false","which","uuidgen","ps","whoami","hostname","uname","mktemp","basename","dirname","readlink","realpath","nl","rev","tac","timeout","nproc","free","pgrep","pkill","tee","od","xxd","comm","split","fold","expand","link","unlink","mkfifo","nohup","logname","groups","cksum","factor","bunzip2","bzcat","cal","chattr","chgrp","chown","clear","cmp","cpio","crc32","dos2unix","fallocate","file","getopt","hd","iconv","install","ln","nice","paste","patch","printenv","renice","shuf","strings","time","truncate","ts","tsort","tty","unix2dos","usleep","watch","zcat"]'
 HOME_DIR="/workspace"
 
-python3 - "$OUT" "$DASH_APPLETS" "$TOYBOX_APPLETS" "$HOME_DIR" <<'PY'
+python3 - "$OUT" "$DASH_APPLETS" "$TOYBOX_APPLETS" "$HOME_DIR" "$(cat "$WASM/toybox.names")" <<'PY'
 import json, hashlib, os, sys
 out, dash_json, toybox_json, home = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 dash_applets = json.loads(dash_json)
@@ -69,8 +70,11 @@ base_files = [
     bundle_file("bin/toybox", "/bin/toybox", applets=toybox_applets),
 ]
 
+# The same programs as WebAssembly, and which of the applets those are.
+base_files[1]["native"] = {"url": "bin/toybox.wasm", "names": sys.argv[5].split()}
+
 runtime = {}
-for rel in ["blink.js", "blink.wasm", "vm-worker.js", "vm-host.js"]:
+for rel in ["blink.js", "blink.wasm", "vm-worker.js", "vm-host.js", "bin/toybox.wasm"]:
     runtime[rel] = meta(os.path.join(out, rel))[0]
 for f in base_files:
     runtime[f["dest"]] = f["sha256"]

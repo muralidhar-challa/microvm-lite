@@ -61,6 +61,9 @@ fi
 # for one): threads that really sleep in futex(), epoll, eventfd, socketpair and
 # waitid. The code is in mvl_event.c and mvl_proc.c.
 #
+# native.patch: runs a program's WebAssembly copy, if it has one, in the place of
+# the x86 one. See mvl_native.h.
+#
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"
@@ -84,6 +87,7 @@ cp "$BLINK_DIR/shell.html" "$SRC_DIR/blink/blink-shell.html"
 # loop in machine.c calls MvlSchedTick every few thousand instructions).
 # mvl_proc.c: pipes, exit statuses, signals, process groups and alarms.
 # mvl_event.c: eventfd, epoll and futex.
+# mvl_native.c and .js: programs that also exist as WebAssembly.
 # ── 4. Build blink.js + blink.wasm ───────────────────────────────────────────
 echo "[4/6] Building blink WASM..."
 mkdir -p "$OUT_DIR"
@@ -107,6 +111,7 @@ emcc \
   "$BLINK_DIR/mvl_dispatch.c" \
   "$BLINK_DIR/mvl_proc.c" \
   "$BLINK_DIR/mvl_event.c" \
+  "$BLINK_DIR/mvl_native.c" --post-js "$BLINK_DIR/mvl_native.js" \
   -I. -I"$BLINK_DIR" \
   -o "$OUT_DIR/blink.js" \
   -DNDEBUG \
@@ -116,10 +121,10 @@ emcc \
   -O3 -flto \
   -s ALLOW_MEMORY_GROWTH=1 \
   -s EXPORTED_RUNTIME_METHODS='["callMain","ccall","FS","TTY","ENV","HEAPU32","stringToNewUTF8","UTF8ToString"]' \
-  -s EXPORTED_FUNCTIONS='["_main","_malloc","_free","_em_reset_getopt","_em_reset_children","_em_main","_em_last_exit","_em_stop","_em_fiber_selftest","_em_fiber_selftest_log","_em_sched_phase2_test"]' \
+  -s EXPORTED_FUNCTIONS='["_main","_malloc","_free","_em_reset_getopt","_em_reset_children","_em_main","_em_last_exit","_em_stop","_em_fiber_selftest","_em_fiber_selftest_log","_em_sched_phase2_test","_em_native_sys","_em_native_tick","_em_native_at","_em_native_sp"]' \
   -s INVOKE_RUN=0 -s EXIT_RUNTIME=0 -s FORCE_FILESYSTEM=1 \
   -s ASYNCIFY -s ASYNCIFY_IGNORE_INDIRECT=1 \
-  -s ASYNCIFY_IMPORTS='["emscripten_sleep","__asyncjs__em_http_fetch","invoke_*"]' \
+  -s ASYNCIFY_IMPORTS='["emscripten_sleep","__asyncjs__em_http_fetch","invoke_*","em_native_run"]' \
   -s ASYNCIFY_ADD='["dynCall_*"]' \
   -s STACK_SIZE=33554432 \
   -sUSE_ZLIB=1
@@ -177,6 +182,9 @@ done
 chmod 755 toybox
 x86_64-linux-musl-strip toybox
 cp toybox "$OUT_DIR/toybox"
+
+# Its filters again, as WebAssembly.
+bash "$DIR/native/build-toybox.sh" "$TOYBOX_DIR" "$OUT_DIR/toybox.wasm" > "$OUT_DIR/toybox.names"
 
 # ── Copy static assets ───────────────────────────────────────────────────────
 cp "$BLINK_DIR"/assets/* "$OUT_DIR/"

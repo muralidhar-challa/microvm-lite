@@ -429,7 +429,18 @@ function stageFile(f) {
     } else if (Array.isArray(f.applets)) {
       applyApplets(f.dest, f.applets);
     }
+    // Optional extra: the same program as WebAssembly, which is many times
+    // faster. Nothing waits for it, since the x86 one does the same.
+    if (f.native) addNative(f).catch(function (e) { self.postMessage({ type: "dbg", text: "native " + f.dest + " skipped: " + e.message }); });
   });
+}
+
+//   f.native: "bin/x.wasm", or { url, names } to use it for some applets only
+async function addNative(f) {
+  var url = f.native.url || f.native;
+  var module = await WebAssembly.compile(await fetchFile(url, 3));
+  await moduleReadyPromise;
+  Module.Native.add(f.dest, module, f.native.names);
 }
 
 // Stage a lazy bundle by name, at most once (idempotent). Both vm.loadBundle()
