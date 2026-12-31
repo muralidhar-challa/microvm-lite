@@ -155,12 +155,16 @@ cp src/dash "$OUT_DIR/dash"
 echo "[6/6] Building toybox..."
 TOYBOX_VER="0.8.14"
 TOYBOX_DIR="/tmp/toybox-$TOYBOX_VER"
-if [ ! -d "$TOYBOX_DIR" ]; then
+# Again when toybox.patch has changed since.
+TOYBOX_STAMP="$(cksum < "$BLINK_DIR/toybox.patch")"
+if [ "$(cat "$TOYBOX_DIR/patched" 2>/dev/null)" != "$TOYBOX_STAMP" ]; then
+  rm -rf "$TOYBOX_DIR"
   curl -L "https://landley.net/toybox/downloads/toybox-$TOYBOX_VER.tar.gz" | tar xz -C /tmp
   # toybox.patch: Perl's regular expressions for grep -P, options that scripts
   # written for GNU's tools use, compression in gzip, sort -n for decimals, and
   # column, join, numfmt, tree, unzip and zip.
   patch -s -p1 -d "$TOYBOX_DIR" < "$BLINK_DIR/toybox.patch"
+  echo "$TOYBOX_STAMP" > "$TOYBOX_DIR/patched"
 fi
 cd "$TOYBOX_DIR"
 # toybox rewrites .config from its defaults when generated/Config.in is newer,
