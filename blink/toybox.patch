@@ -1,0 +1,2577 @@
+diff --git a/lib/perlre.c b/lib/perlre.c
+new file mode 100644
+index 0000000..aec72db
+--- /dev/null
++++ b/lib/perlre.c
+@@ -0,0 +1,887 @@
++/* perlre.c - Perl's regular expressions
++ *
++ * A pattern becomes a small program, which runs with a stack of the choices it
++ * can still go back to. That's what Perl does too, and what lookaround, lazy
++ * repeats and back references need.
++ *
++ * Not here: recursion, conditionals, and callouts.
++ */
++
++#include "toys.h"
++#include "perlre.h"
++#include <wctype.h>
++
++enum { OEND, OCHAR, OANY, OSET, OSPLIT, OJMP, OOPEN, OCLOSE, OBOL, OEOL, OBOS, OEOS,
++  OEOSNL, OWORD, ONWORD, OBACK, OLOOK, OBEHIND, OATOMIC, OKEEP, OMARK, OMOVED,
++  OHERE, ONEVER };
++
++// flags of an instruction
++enum { FI = 1, FM = 2, FS = 4, FX = 8, FNEG = 16 };
++
++#define INF 1000000000
++#define MAXCODE 100000
++#define MAXSTEPS 20000000
++
++struct set { int n, neg; unsigned (*r)[2]; };  // {CLASS, name} is a class
++#define CLASS 0x80000000u
++
++struct ins { int op, x, y, f; struct set *set; };
++
++struct perlre {
++  struct ins *c;
++  int n, max, ncap, nmark, depth;
++  char *p, **names, *err;
++};
++
++struct back { int pc, slot; long pos; };
++
++static int emit(struct perlre *r, int op, int x, int y, int f)
++{
++  if (r->n == MAXCODE) {
++    r->err = "pattern is too big";
++    return 0;
++  }
++  if (r->n == r->max)
++    r->c = xrealloc(r->c, (r->max = r->max*2+32)*sizeof(*r->c));
++  r->c[r->n] = (struct ins){op, x, y, f};
++
++  return r->n++;
++}
++
++// Makes room for an instruction. Jumps are relative, so what moves stays right.
++static struct ins *insert(struct perlre *r, int at)
++{
++  emit(r, OEND, 0, 0, 0);
++  memmove(r->c+at+1, r->c+at, (r->n-1-at)*sizeof(*r->c));
++
++  return r->c+at;
++}
++
++static void range(struct set *s, unsigned a, unsigned b)
++{
++  if (!(s->n&7)) s->r = xrealloc(s->r, (s->n+8)*sizeof(*s->r));
++  s->r[s->n][0] = a;
++  s->r[s->n++][1] = b;
++}
++
++static int isclass(int c, unsigned u)
++{
++  if (c>='a' && c<='z') switch (c) {
++    case 'd': return u>='0' && u<='9';
++    case 'w': return u=='_' || (u<128 ? isalnum(u) : iswalnum(u));
++    case 's': return u==' ' || (u>=9 && u<=13) || u==0x85 || u==0xa0
++      || u==0x1680 || (u>=0x2000 && u<=0x200a) || u==0x2028 || u==0x2029
++      || u==0x202f || u==0x205f || u==0x3000;
++    case 'h': return u=='\t' || (u!=0x85 && u!=0x2028 && u!=0x2029
++      && (u<10 || u>13) && isclass('s', u));
++    case 'v': return (u>=10 && u<=13) || u==0x85 || u==0x2028 || u==0x2029;
++    // The rest are for [:name:] and \p{name}
++    case 'l': return iswalpha(u);
++    case 'u': return iswupper(u);
++    case 'o': return iswlower(u);
++    case 'n': return isclass('d', u) || (u>=128 && iswalnum(u) && !iswalpha(u));
++    case 'p': return u<128 ? ispunct(u) : iswpunct(u);
++    case 'c': return u<32 || u==127;
++    case 'g': return u>32 && u!=127;
++    case 'r': return u>=32 && u!=127;
++    case 'x': return u<128 && isxdigit(u);
++    case 'a': return u<128;
++    case 'i': return 1;
++    case 'm': return isclass('l', u) || isclass('d', u);
++  }
++
++  return !isclass(tolower(c), u);
++}
++
++static int inset(struct set *s, unsigned u, int icase)
++{
++  unsigned v[3] = {u, icase ? towlower(u) : u, icase ? towupper(u) : u};
++  int i, j;
++
++  for (i = 0; i<s->n; i++) for (j = 0; j<1+2*icase; j++)
++    if (s->r[i][0]==CLASS ? isclass(s->r[i][1], v[j])
++      : v[j]>=s->r[i][0] && v[j]<=s->r[i][1]) return !s->neg;
++
++  return s->neg;
++}
++
++// One character, and how long it is. Bytes that aren't UTF-8 stand for nothing
++// but themselves.
++static int getwc_at(char *s, long left, unsigned *u)
++{
++  int n;
++
++  if (!(*s&0x80)) {
++    *u = *s;
++    return 1;
++  }
++  if ((n = utf8towc(u, s, left>4 ? 4 : left))>0) return n;
++  *u = 0x110000+(255&*s);
++
++  return 1;
++}
++
++static unsigned hex(struct perlre *r, int max)
++{
++  unsigned u = 0;
++
++  while (max-- && isxdigit(*r->p)) {
++    u = u*16+(isdigit(*r->p) ? *r->p-'0' : (*r->p|32)-'a'+10);
++    r->p++;
++  }
++
++  return u;
++}
++
++// After a backslash: returns a character, or a class as CLASS|name.
++static unsigned escape(struct perlre *r, int inside)
++{
++  int c = *r->p++, neg;
++  char *s, *e, *props = "L\0lLu\0uLl\0oN\0nNd\0dP\0pZ\0sZs\0hS\0p";
++  unsigned u;
++
++  if (!c) {
++    r->p--;
++    r->err = "pattern ends with \\";
++    return 0;
++  }
++  if (strchr("dDwWsShHvV", c)) return CLASS|c;
++  if (c=='t') return '\t';
++  if (c=='n') return '\n';
++  if (c=='r') return '\r';
++  if (c=='f') return '\f';
++  if (c=='a') return '\a';
++  if (c=='e') return 27;
++  if (c=='b' && inside) return '\b';
++  if (c=='c' && *r->p) return 64^toupper(*r->p++);
++  if (c=='x') {
++    if (*r->p!='{') return hex(r, 2);
++    r->p++;
++    u = hex(r, 8);
++    if (*r->p!='}') r->err = "missing } after \\x{";
++    else r->p++;
++
++    return u;
++  }
++  if (c=='0' || (inside && isdigit(c) && c<'8')) {
++    for (u = c-'0', neg = 0; neg<2 && *r->p>='0' && *r->p<'8'; neg++)
++      u = u*8+*r->p++-'0';
++
++    return u;
++  }
++  if (c=='o' && *r->p=='{') {
++    for (u = 0, r->p++; *r->p>='0' && *r->p<'8';) u = u*8+*r->p++-'0';
++    if (*r->p++!='}') r->err = "missing } after \\o{";
++
++    return u;
++  }
++  if (c=='p' || c=='P') {
++    neg = c=='P';
++    s = r->p;
++    if (*s=='{') {
++      if (*++s=='^') neg ^= 1, s++;
++      if (!(e = strchr(s, '}'))) e = s;
++      r->p = e+!!*e;
++    } else e = s+!!*s, r->p = e;
++    if (e-s==3 && !strncmp(s, "Any", 3)) return CLASS|(neg ? 'I' : 'i');
++    for (; *props; props += strlen(props)+2)
++      if (e-s==strlen(props) && !strncmp(s, props, e-s)) {
++        c = props[strlen(props)+1];
++
++        return CLASS|(neg ? toupper(c) : c);
++      }
++    r->err = "unknown \\p{...}";
++
++    return 0;
++  }
++  if (isalnum(c)) r->err = "unknown escape after \\";
++  if (c&0x80) {
++    r->p += getwc_at(r->p-1, strlen(r->p-1), &u)-1;
++    return u;
++  }
++
++  return c;
++}
++
++static struct set *parse_set(struct perlre *r)
++{
++  struct set *s = xzalloc(sizeof(*s));
++  char *start = r->p, *e, *names = "alpha\0ldigit\0dalnum\0mupper\0ulower\0o"
++    "space\0spunct\0pxdigit\0xblank\0hcntrl\0cgraph\0gprint\0rword\0wascii\0a";
++  unsigned a, b;
++
++  if (*r->p=='^') s->neg = 1, start = ++r->p;
++  while (!r->err) {
++    if (!*r->p) {
++      r->err = "missing ]";
++      break;
++    }
++    if (*r->p==']' && r->p!=start) {
++      r->p++;
++      break;
++    }
++    if (*r->p=='[' && r->p[1]==':' && (e = strstr(r->p+2, ":]"))) {
++      int neg = r->p[2]=='^';
++      char *n = names;
++
++      r->p += 2+neg;
++      for (; *n; n += strlen(n)+2)
++        if (strlen(n)==e-r->p && !strncmp(n, r->p, e-r->p)) break;
++      if (!*n) r->err = "unknown [:class:]";
++      else {
++        a = n[strlen(n)+1];
++        range(s, CLASS, neg ? toupper(a) : a);
++      }
++      r->p = e+2;
++      continue;
++    }
++    if (*r->p=='\\') {
++      if (r->p[1]=='E') {
++        r->p += 2;
++        continue;
++      }
++      r->p++;
++      a = escape(r, 1);
++    } else r->p += getwc_at(r->p, strlen(r->p), &a);
++    if (a&CLASS) {
++      range(s, CLASS, a&~CLASS);
++      continue;
++    }
++    b = a;
++    if (*r->p=='-' && r->p[1] && r->p[1]!=']') {
++      char *was = r->p++;
++
++      if (*r->p=='\\') {
++        r->p++;
++        b = escape(r, 1);
++      } else if (*r->p=='[' && r->p[1]==':') b = CLASS;
++      else r->p += getwc_at(r->p, strlen(r->p), &b);
++      if (b&CLASS) {  // a class can't end a range, so that was just a -
++        b = a;
++        r->p = was+1;
++        range(s, '-', '-');
++      } else if (b<a) r->err = "range out of order in []";
++    }
++    range(s, a, b);
++  }
++
++  return s;
++}
++
++static int name_of(struct perlre *r, char *s, int len, int add)
++{
++  int i;
++
++  for (i = 1; i<=r->ncap; i++)
++    if (r->names[i] && strlen(r->names[i])==len && !strncmp(r->names[i],s,len))
++      return i;
++  if (add) r->names[r->ncap] = xstrndup(s, len);
++
++  return 0;
++}
++
++static void parse_alt(struct perlre *r, int *flags, int *lo, int *hi);
++
++static int plus(int a, int b)
++{
++  return a>=INF || b>=INF || a+b>=INF ? INF : a+b;
++}
++
++static int repeated(int a, int b)
++{
++  return !a || !b ? 0 : a>=INF || b>=INF || (long long)a*b>=INF ? INF : a*b;
++}
++
++static void group(struct perlre *r, int *flags, int *lo, int *hi)
++{
++  int at, cap = 0, f = *flags, l, h, neg, on = 1, op = 0;
++  char *s, *e, end;
++
++  if (++r->depth>200) {
++    r->err = "too many ( inside each other";
++    return;
++  }
++  if (*r->p=='*') {
++    r->err = "(*VERBS) aren't supported";
++    return;
++  }
++  if (*r->p!='?') cap = 1;
++  else {
++    s = ++r->p;
++    if (*s=='#') {
++      if (!(r->p = strchr(s, ')'))) r->p = s, r->err = "missing )";
++      else r->p++;
++      r->depth--;
++      return;
++    }
++    if (*s=='P' && (s[1]=='<' || s[1]=='=')) s = ++r->p;
++    if (*s=='=' && s[-1]=='P') {
++      if (!(e = strchr(s, ')')) || !(l = name_of(r, s+1, e-s-1, 0)))
++        r->err = "unknown group name";
++      else {
++        emit(r, OBACK, l, 0, f);
++        *hi = INF;
++        r->p = e+1;
++      }
++      r->depth--;
++      return;
++    }
++    if (*s==':') r->p++;
++    else if (*s=='=' || *s=='!') op = OLOOK, neg = *r->p++=='!';
++    else if (*s=='>') op = OATOMIC, neg = 0, r->p++;
++    else if (*s=='<' && (s[1]=='=' || s[1]=='!'))
++      op = OBEHIND, neg = s[1]=='!', r->p += 2;
++    else if (*s=='<' || *s=='\'') {
++      end = *s=='<' ? '>' : '\'';
++      if (!(e = strchr(++s, end)) || e==s) {
++        r->err = "bad group name";
++        return;
++      }
++      cap = 1;
++      r->names = xrealloc(r->names, (r->ncap+2)*sizeof(char *));
++      r->names[r->ncap+1] = 0;
++      r->ncap++;
++      if (name_of(r, s, e-s, 1)) r->err = "two groups with the same name";
++      r->ncap--;
++      r->p = e+1;
++    } else {
++      for (; *r->p && *r->p!=')' && *r->p!=':'; r->p++) {
++        int bit = *r->p=='i' ? FI : *r->p=='m' ? FM : *r->p=='s' ? FS
++          : *r->p=='x' ? FX : 0;
++
++        if (*r->p=='-') on = 0;
++        else if (*r->p=='^') f = 0;
++        else if (!bit) {
++          r->err = "unknown (?...)";
++          return;
++        } else f = on ? f|bit : f&~bit;
++      }
++      if (*r->p==')') {  // for the rest of the group around this
++        *flags = f;
++        r->p++;
++        r->depth--;
++        return;
++      }
++      if (*r->p) r->p++;
++    }
++  }
++
++  if (cap) {
++    r->names = xrealloc(r->names, (r->ncap+2)*sizeof(char *));
++    if (r->p[-1]=='(') r->names[r->ncap+1] = 0;
++    cap = ++r->ncap;
++    emit(r, OOPEN, cap, 0, 0);
++  }
++  at = op ? emit(r, op, 0, 0, 0) : 0;
++  parse_alt(r, &f, &l, &h);
++  if (r->err) return;
++  if (*r->p++!=')') {
++    r->p--;
++    r->err = "missing )";
++    return;
++  }
++  if (cap) emit(r, OCLOSE, cap, 0, 0);
++  if (op) {
++    emit(r, op==OBEHIND ? OHERE : OEND, 0, 0, 0);
++    r->c[at].x = r->n-at;
++    r->c[at].f = neg*FNEG;
++    if (op==OBEHIND) {
++      r->c[at].y = h;
++      r->c[at].set = (void *)(long)l;
++    }
++  }
++  if (op!=OLOOK && op!=OBEHIND) *lo = l, *hi = h;
++  r->depth--;
++}
++
++// {2}, {2,}, {2,5}, {,5}: anything else is just text
++static int braces(char *s, int *min, int *max)
++{
++  char *p = s+1;
++  int a = -1, b = -1;
++
++  if (isdigit(*p)) for (a = 0; isdigit(*p) && a<100000;) a = a*10+*p++-'0';
++  if (*p==',') {
++    p++;
++    if (isdigit(*p)) for (b = 0; isdigit(*p) && b<100000;) b = b*10+*p++-'0';
++    else if (a>=0) b = INF;
++  } else b = a;
++  if (*p!='}' || b<0) return 0;
++  *min = a<0 ? 0 : a;
++  *max = b;
++
++  return p+1-s;
++}
++
++static void parse_seq(struct perlre *r, int *flags, int *lo, int *hi)
++{
++  int at, len, min, max, lazy, own, l, h, i, single, quote = 0, f;
++  unsigned u;
++  struct ins *body;
++
++  *lo = *hi = 0;
++  while (*r->p && !r->err) {
++    at = r->n;
++    l = h = single = 1;
++    f = *flags;
++    if (quote || (*r->p=='\\' && r->p[1]=='Q')) {
++      if (!quote) r->p += 2, quote = 1;
++      if (*r->p=='\\' && r->p[1]=='E') r->p += 2, quote = 0;
++      else if (*r->p) {
++        r->p += getwc_at(r->p, strlen(r->p), &u);
++        emit(r, OCHAR, u, 0, f);
++        goto repeat;
++      }
++      continue;
++    }
++    if (*r->p=='|' || *r->p==')') break;
++    if (f&FX) {
++      if (isspace(*r->p)) {
++        r->p++;
++        continue;
++      }
++      if (*r->p=='#') {
++        while (*r->p && *r->p!='\n') r->p++;
++        continue;
++      }
++    }
++    switch (*r->p) {
++      case '^':
++        r->p++;
++        emit(r, f&FM ? OBOL : OBOS, 0, 0, f);
++        l = h = 0;
++        break;
++      case '$':
++        r->p++;
++        emit(r, f&FM ? OEOL : OEOSNL, 0, 0, f);
++        l = h = 0;
++        break;
++      case '.':
++        r->p++;
++        emit(r, OANY, 0, 0, f);
++        break;
++      case '[':
++        r->p++;
++        emit(r, OSET, 0, 0, f);
++        r->c[at].set = parse_set(r);
++        break;
++      case '(':
++        r->p++;
++        l = h = single = 0;
++        group(r, flags, &l, &h);
++        if (r->n==at) continue;
++        break;
++      case '*': case '+': case '?':
++        r->err = "nothing to repeat";
++        return;
++      case '\\': {
++        int c = r->p[1], n = 0, zero = 0;
++        char *e, *s = r->p+2;
++
++        if (c=='b' || c=='B') zero = c=='b' ? OWORD : ONWORD;
++        else if (c=='A' || c=='G') zero = OBOS;
++        else if (c=='z') zero = OEOS;
++        else if (c=='Z') zero = OEOSNL;
++        else if (c=='K') zero = OKEEP;
++        if (zero) {
++          r->p += 2;
++          emit(r, zero, 0, 0, f);
++          l = h = 0;
++          break;
++        }
++        if (c=='E') {
++          r->p += 2;
++          continue;
++        }
++        if (c=='N' && *s!='{') {
++          r->p += 2;
++          emit(r, OANY, 0, 0, f&~FS);
++          break;
++        }
++        if (c=='R') {  // (?>\r\n|\v)
++          char *was = s;
++
++          r->p = "?>\\r\\n|\\v)";
++          group(r, flags, &l, &h);
++          r->p = was;
++          single = 0;
++          break;
++        }
++        if (c>='1' && c<='9') {
++          for (n = 0, s--; isdigit(*s) && n<1000;) n = n*10+*s++-'0';
++          // Two digits are only a group if there have been that many.
++          if (n>9 && n>r->ncap && c<'8') {
++            for (n = 0, s = r->p+1; s-r->p<4 && *s>='0' && *s<'8';)
++              n = n*8+*s++-'0';
++            r->p = s;
++            emit(r, OCHAR, n, 0, f);
++            break;
++          }
++          r->p = s;
++        } else if (c=='g' || c=='k') {
++          int back = 0;
++
++          if (strchr("{<'", *s) && *s) {
++            e = strchr(s+1, *s=='{' ? '}' : *s=='<' ? '>' : '\'');
++            if (!e) {
++              r->err = "bad back reference";
++              return;
++            }
++            s++;
++          } else e = s+strspn(s, "-0123456789");
++          if (*s=='-') back = 1, s++;
++          if (isdigit(*s)) n = strtol(s, 0, 10);
++          else n = name_of(r, s, e-s, 0);
++          if (back) n = r->ncap+1-n;
++          r->p = *e && strchr("}>'", *e) ? e+1 : e;
++        }
++        if (n || (c=='g' || c=='k')) {
++          if (n<1) {
++            r->err = "back reference to a group that isn't there";
++            return;
++          }
++          emit(r, OBACK, n, 0, f);
++          l = single = 0;
++          h = INF;
++          break;
++        }
++        r->p++;
++        u = escape(r, 0);
++        if (u&CLASS) {
++          struct set *s = xzalloc(sizeof(*s));
++
++          range(s, CLASS, u&~CLASS);
++          emit(r, OSET, 0, 0, f);
++          r->c[at].set = s;
++        } else emit(r, OCHAR, u, 0, f);
++        break;
++      }
++      default:
++        r->p += getwc_at(r->p, strlen(r->p), &u);
++        emit(r, OCHAR, u, 0, f);
++    }
++repeat:
++    if (r->err) return;
++
++    // How often?
++    if ((f&FX) && !quote) while (isspace(*r->p)) r->p++;
++    min = max = 1;
++    len = 0;
++    if (!quote || (r->p[0]=='\\' && r->p[1]=='E')) {
++      if (quote) r->p += 2, quote = 0;
++      if (*r->p=='*') min = 0, max = INF, len = 1;
++      else if (*r->p=='+') max = INF, len = 1;
++      else if (*r->p=='?') min = 0, len = 1;
++      else if (*r->p=='{') len = braces(r->p, &min, &max);
++    }
++    if (len) {
++      if (max<min) {
++        r->err = "numbers out of order in {}";
++        return;
++      }
++      r->p += len;
++      lazy = *r->p=='?';
++      own = *r->p=='+';
++      r->p += lazy|own;
++      len = r->n-at;
++      body = xmemdup(r->c+at, len*sizeof(*body));
++      r->n = at;
++      if (own) emit(r, OATOMIC, 0, 0, 0);
++      for (i = 0; (i<min || (max<INF && i<max)) && !r->err; i++) {
++        int j, need = i>=min;
++
++        // a{0,2} is (a(a)?)?, but giving up always goes to the end
++        if (need) emit(r, OSPLIT, 1, (max-i)*(len+1), lazy);
++        for (j = 0; j<len; j++) {
++          emit(r, 0, 0, 0, 0);
++          if (!r->err) r->c[r->n-1] = body[j];
++        }
++      }
++      if (max>=INF && !r->err) {
++        // Going round without moving would never end.
++        int mark = l || single ? 0 : ++r->nmark, extra = mark ? 2 : 0;
++
++        emit(r, OSPLIT, 1, len+extra+2, lazy);
++        if (mark) emit(r, OMARK, mark, 0, 0);
++        for (i = 0; i<len; i++) {
++          emit(r, 0, 0, 0, 0);
++          if (!r->err) r->c[r->n-1] = body[i];
++        }
++        if (mark) emit(r, OMOVED, mark, 0, 0);
++        emit(r, OJMP, -(len+extra+1), 0, 0);
++      }
++      if (own && !r->err) {
++        emit(r, OEND, 0, 0, 0);
++        r->c[at].x = r->n-at;
++      }
++      free(body);
++      l = repeated(l, min);
++      h = repeated(h, max);
++    }
++    *lo = plus(*lo, l);
++    *hi = plus(*hi, h);
++  }
++}
++
++static void parse_alt(struct perlre *r, int *flags, int *lo, int *hi)
++{
++  int at = r->n, jmp, l, h, f = *flags;
++  struct ins *i;
++
++  parse_seq(r, &f, lo, hi);
++  if (r->err || *r->p!='|') return;
++  r->p++;
++  i = insert(r, at);
++  jmp = emit(r, OJMP, 0, 0, 0);
++  if (r->err) return;
++  i = r->c+at;
++  *i = (struct ins){OSPLIT, 1, r->n-at, 0};
++  if (++r->depth>2000) r->err = "too many |";
++  else parse_alt(r, &f, &l, &h);  // (?i) goes on in what follows
++  if (r->err) return;
++  r->depth--;
++  r->c[jmp].x = r->n-jmp;
++  *lo = minof(*lo, l);
++  *hi = maxof(*hi, h);
++}
++
++struct run {
++  struct perlre *r;
++  char *s;
++  long len, *slot, steps;
++  int nslot;
++};
++
++static int isword(struct run *x, long pos, int before)
++{
++  unsigned u;
++  long p = pos;
++
++  if (before) {
++    if (!pos) return 0;
++    for (p--; p && pos-p<4 && (x->s[p]&0xc0)==0x80;) p--;
++    if (p+getwc_at(x->s+p, pos-p, &u)!=pos) return 0;
++  } else {
++    if (pos==x->len) return 0;
++    getwc_at(x->s+pos, x->len-pos, &u);
++  }
++
++  return isclass('w', u);
++}
++
++// Returns where a match that starts at pos ends, -1 for none, -2 for giving up.
++static long run(struct run *x, int pc, long pos, long here)
++{
++  struct back *st = 0;
++  long n = 0, max = 0, i, end = -1, *old = 0, res;
++  struct ins *c = x->r->c, *in;
++  unsigned u, v;
++  int k;
++
++#define PUSH(a, b, p) do { \
++    if (n==max) st = xrealloc(st, (max = max*2+64)*sizeof(*st)); \
++    st[n++] = (struct back){a, b, p}; \
++  } while (0)
++#define SET(k, val) do { \
++    PUSH(-1, k, x->slot[k]); \
++    x->slot[k] = val; \
++  } while (0)
++
++  for (;;) {
++    if (++x->steps>MAXSTEPS) {
++      end = -2;
++      break;
++    }
++    in = c+pc;
++    switch (in->op) {
++      case OEND:
++        end = pos;
++        goto done;
++      case OHERE:
++        if (pos!=here) goto fail;
++        end = pos;
++        goto done;
++      case OCHAR:
++        if (pos>=x->len) goto fail;
++        k = getwc_at(x->s+pos, x->len-pos, &u);
++        v = in->x;
++        if (u!=v && (!(in->f&FI) || (towlower(u)!=towlower(v)
++          && towupper(u)!=towupper(v)))) goto fail;
++        pos += k;
++        pc++;
++        continue;
++      case OANY:
++        if (pos>=x->len || (x->s[pos]=='\n' && !(in->f&FS))) goto fail;
++        pos += getwc_at(x->s+pos, x->len-pos, &u);
++        pc++;
++        continue;
++      case OSET:
++        if (pos>=x->len) goto fail;
++        k = getwc_at(x->s+pos, x->len-pos, &u);
++        if (!inset(in->set, u, in->f&FI)) goto fail;
++        pos += k;
++        pc++;
++        continue;
++      case OSPLIT:
++        PUSH(pc+(in->f ? in->x : in->y), -1, pos);
++        pc += in->f ? in->y : in->x;
++        continue;
++      case OJMP:
++        pc += in->x;
++        continue;
++      case OOPEN:
++        SET((x->r->ncap+1)*2+in->x, pos);
++        pc++;
++        continue;
++      case OCLOSE:
++        // Only now, because a group can refer to what it had the last time.
++        i = x->slot[(x->r->ncap+1)*2+in->x];
++        SET(in->x*2, i);
++        SET(in->x*2+1, pos);
++        pc++;
++        continue;
++      case OKEEP:
++        SET(0, pos);
++        pc++;
++        continue;
++      case OMARK:
++        SET(x->nslot-in->x, pos);
++        pc++;
++        continue;
++      case OMOVED:
++        // Once round without moving is enough: go on after the jump back.
++        pc += 1+(x->slot[x->nslot-in->x]==pos);
++        continue;
++      case OBOS:
++        if (pos) goto fail;
++        pc++;
++        continue;
++      case OBOL:
++        if (pos && (x->s[pos-1]!='\n' || pos==x->len)) goto fail;
++        pc++;
++        continue;
++      case OEOS:
++        if (pos!=x->len) goto fail;
++        pc++;
++        continue;
++      case OEOSNL:
++        if (pos!=x->len && (pos!=x->len-1 || x->s[pos]!='\n')) goto fail;
++        pc++;
++        continue;
++      case OEOL:
++        if (pos!=x->len && x->s[pos]!='\n') goto fail;
++        pc++;
++        continue;
++      case OWORD: case ONWORD:
++        if ((isword(x, pos, 1)!=isword(x, pos, 0))!=(in->op==OWORD)) goto fail;
++        pc++;
++        continue;
++      case OBACK:
++        if (in->x>x->r->ncap || x->slot[in->x*2+1]<0) goto fail;
++        i = x->slot[in->x*2];
++        for (res = x->slot[in->x*2+1]; i<res;) {
++          if (pos>=x->len) goto fail;
++          i += getwc_at(x->s+i, res-i, &u);
++          pos += getwc_at(x->s+pos, x->len-pos, &v);
++          if (u!=v && (!(in->f&FI) || towlower(u)!=towlower(v))) goto fail;
++        }
++        pc++;
++        continue;
++      case OLOOK: case OATOMIC: case OBEHIND:
++        old = xmemdup(x->slot, x->nslot*sizeof(long));
++        if (in->op!=OBEHIND) res = run(x, pc+1, pos, 0);
++        else {
++          int lo = (long)in->set, chars = 0;
++
++          res = -1;
++          for (i = pos;;) {
++            if (chars>=lo) res = run(x, pc+1, i, pos);
++            if (res!=-1 || !i || chars++==in->y) break;
++            do i--; while (i && (x->s[i]&0xc0)==0x80);
++          }
++        }
++        if (res==-2) {
++          free(old);
++          end = -2;
++          goto done;
++        }
++        // Groups keep what they got in there, until we go back before it.
++        for (i = 0; i<x->nslot; i++) if (old[i]!=x->slot[i]) {
++          if (res<0 || (in->f&FNEG)) x->slot[i] = old[i];
++          else PUSH(-1, i, old[i]);
++        }
++        free(old);
++        if ((res<0)!=!!(in->f&FNEG)) goto fail;
++        if (in->op==OATOMIC) pos = res;
++        pc += in->x;
++        continue;
++      default:
++        goto fail;
++    }
++
++fail:
++    for (;;) {
++      if (!n) goto done;
++      n--;
++      if (st[n].pc>=0) break;
++      x->slot[st[n].slot] = st[n].pos;
++    }
++    pc = st[n].pc;
++    pos = st[n].pos;
++  }
++
++done:
++  free(st);
++
++  return end;
++}
++
++struct perlre *perlre_new(char *pattern, int icase, int multiline, char **err)
++{
++  struct perlre *r = xzalloc(sizeof(*r));
++  int lo, hi, f = icase*FI|multiline*FM, i;
++
++  r->p = pattern;
++  r->names = xzalloc(sizeof(char *));
++  parse_alt(r, &f, &lo, &hi);
++  if (!r->err && *r->p) r->err = "unmatched )";
++  emit(r, OEND, 0, 0, 0);
++  for (i = 0; i<r->n && !r->err; i++) if (r->c[i].op==OBACK && r->c[i].x>r->ncap)
++    r->err = "back reference to a group that isn't there";
++
++  if (!(*err = r->err)) return r;
++  free(r->c);
++  free(r);
++
++  return 0;
++}
++
++int perlre_find(struct perlre *r, char *line, long len, long at, regmatch_t *m)
++{
++  struct run x = {r, line, len};
++  struct ins *c = r->c;
++  long end = -1, i, start;
++
++  while (c->op==OOPEN) c++;
++  x.nslot = (r->ncap+1)*3+r->nmark+1;
++  x.slot = xmalloc(x.nslot*sizeof(long));
++  for (start = at; start<=len; start++) {
++    if (start>at && start<len && (line[start]&0xc0)==0x80) continue;
++    // Most patterns start with a letter, and most places don't have it.
++    if (c->op==OCHAR && c->x<128 && !(c->f&FI)) {
++      char *s = start<len ? memchr(line+start, c->x, len-start) : 0;
++
++      if (!s) break;
++      start = s-line;
++    }
++    for (i = 0; i<x.nslot; i++) x.slot[i] = -1;
++    x.slot[0] = start;
++    if ((end = run(&x, 0, start, 0))!=-1) break;
++    if (c->op==OBOS) break;
++  }
++  m->rm_so = x.slot[0];
++  m->rm_eo = end;
++  free(x.slot);
++
++  return end==-2 ? -1 : end>=0;
++}
+diff --git a/lib/perlre.h b/lib/perlre.h
+new file mode 100644
+index 0000000..0d7ac0e
+--- /dev/null
++++ b/lib/perlre.h
+@@ -0,0 +1,9 @@
++// Perl's regular expressions, as far as people use them with grep -P.
++struct perlre;
++
++// Returns what's wrong with the pattern in *err, and then 0.
++struct perlre *perlre_new(char *pattern, int icase, int multiline, char **err);
++
++// Finds the first match in line[0..len) that starts at `at` or later. Returns 1
++// and where it is, 0 if there's none, and -1 if it takes too long to tell.
++int perlre_find(struct perlre *re, char *line, long len, long at, regmatch_t *m);
+diff --git a/toys/other/column.c b/toys/other/column.c
+new file mode 100644
+index 0000000..961c539
+--- /dev/null
++++ b/toys/other/column.c
+@@ -0,0 +1,134 @@
++/* column.c - line up text in columns
++ *
++ * No standard.
++
++USE_COLUMN(NEWTOY(column, "c(output-width)#<1o(output-separator):s(separator):N(table-columns):R(table-right):t(table)n", TOYFLAG_USR|TOYFLAG_BIN))
++
++config COLUMN
++  bool "column"
++  default y
++  help
++    usage: column [-t] [-s CHARS] [-o STR] [-N NAMES] [-R LIST] [-c WIDTH] [FILE...]
++
++    Line up text in columns. Without -t, put lines next to each other to fill
++    the width of the screen.
++
++    -c	Width of the output (default the screen's, or 80)
++    -N	Names for a heading, separated by commas (implies -t)
++    -o	Put STR between columns (default two spaces)
++    -R	Columns to align right: numbers or names, separated by commas
++    -s	Each of these CHARS ends a column (default any whitespace)
++    -t	Table: one row per line
++*/
++
++#define FOR_column
++#include "toys.h"
++
++GLOBALS(
++  char *R, *N, *s, *o;
++  long c;
++
++  char ***row;
++  int *cols, rows, max, *width;
++)
++
++static void add_row(char *line, char *sep)
++{
++  char **row = 0, *end;
++  int n = 0;
++
++  for (;;) {
++    if (!sep) while (isspace(*line)) line++;
++    if (!sep && !*line) break;
++    end = sep ? strpbrk(line, sep) : line+strcspn(line, " \t\r\v\f");
++    if (!(n&15)) row = xrealloc(row, (n+16)*sizeof(char *));
++    row[n++] = line;
++    if (!end || !*end) break;
++    *end = 0;
++    line = end+1;
++  }
++  if (!(TT.rows&255)) {
++    TT.row = xrealloc(TT.row, (TT.rows+256)*sizeof(char **));
++    TT.cols = xrealloc(TT.cols, (TT.rows+256)*sizeof(int));
++  }
++  TT.row[TT.rows] = row;
++  TT.cols[TT.rows++] = n;
++  TT.max = maxof(TT.max, n);
++}
++
++static void do_column(char **pline, long len)
++{
++  char *line;
++
++  if (!pline) return;
++  line = *pline;
++  *pline = 0;
++  if (len && line[len-1]=='\n') line[--len] = 0;
++  if (len && line[len-1]=='\r') line[--len] = 0;
++  if (!line[strspn(line, " \t")]) free(line);
++  else if (FLAG(t)) add_row(line, TT.s);
++  else add_row(line, "\n");
++}
++
++static int is_right(int col)
++{
++  char *s = TT.R, *name = TT.N && col<*TT.cols ? TT.row[0][col] : 0;
++  int len;
++
++  for (; s && *s; s += len+!!s[len]) {
++    len = strcspn(s, ",");
++    if (len && len==strspn(s, "0123456789")) {
++      if (atoi(s)==col+1) return 1;
++    } else if (name && strlen(name)==len && !strncmp(s, name, len)) return 1;
++  }
++
++  return 0;
++}
++
++void column_main(void)
++{
++  int i, j, k, per, down, wide = 0;
++  unsigned width = 80, height = 0;
++
++  if (TT.N) {
++    toys.optflags |= FLAG_t;
++    add_row(xstrdup(TT.N), ",");
++  }
++  if (!TT.o) TT.o = "  ";
++  loopfiles_lines(toys.optargs, do_column);
++  if (!TT.rows) return;
++
++  if (FLAG(t)) {
++    TT.width = xzalloc(TT.max*sizeof(int));
++    for (i = 0; i<TT.rows; i++) for (j = 0; j<TT.cols[i]; j++)
++      TT.width[j] = maxof(TT.width[j], utf8len(TT.row[i][j]));
++    for (i = 0; i<TT.rows; i++) {
++      for (j = 0; j<TT.cols[i]; j++) {
++        k = TT.width[j]-utf8len(TT.row[i][j]);
++        if (j) xputsn(TT.o);
++        if (is_right(j)) xprintf("%*s%s", k, "", TT.row[i][j]);
++        // Nothing after the last one needs it to be wider
++        else xprintf("%s%*s", TT.row[i][j], j+1<TT.max ? k : 0, "");
++      }
++      xputc('\n');
++    }
++
++    return;
++  }
++
++  // Fill the screen, down and then right. Columns start at tab stops.
++  if (TT.c) width = TT.c;
++  else terminal_size(&width, &height);
++  for (i = 0; i<TT.rows; i++) wide = maxof(wide, utf8len(TT.row[i][0]));
++  wide = (wide|7)+1;
++  per = maxof(1, (int)width/wide);
++  down = (TT.rows+per-1)/per;
++  for (i = 0; i<down; i++) {
++    for (j = i; j<TT.rows; j += down) {
++      xputsn(TT.row[j][0]);
++      if (j+down<TT.rows)
++        for (k = utf8len(TT.row[j][0]); k<wide; k = (k|7)+1) xputc('\t');
++    }
++    xputc('\n');
++  }
++}
+diff --git a/toys/other/join.c b/toys/other/join.c
+new file mode 100644
+index 0000000..09487a5
+--- /dev/null
++++ b/toys/other/join.c
+@@ -0,0 +1,217 @@
++/* join.c - put lines of two files together that have the same key
++ *
++ * See https://pubs.opengroup.org/onlinepubs/9699919799/utilities/join.html
++
++USE_JOIN(NEWTOY(join, "<2>2(header)(check-order)(nocheck-order)a*e:i(ignore-case)j#<1o:t:v*z(zero-terminated)1#2#", TOYFLAG_USR|TOYFLAG_BIN))
++
++config JOIN
++  bool "join"
++  default y
++  help
++    usage: join [-iz] [-1 FIELD] [-2 FIELD] [-j FIELD] [-a N] [-v N] [-e STR] [-o LIST] [-t CHAR] [--header] FILE1 FILE2
++
++    Join lines of two files on a field they have in common. Both files have to
++    be sorted on it. One FILE can be "-" for stdin.
++
++    -1	Field of FILE1 to join on (default 1)
++    -2	Field of FILE2 to join on (default 1)
++    -a	Show lines of file N (1 or 2) that have no match, too
++    -e	Show STR for fields that are missing
++    -i	Ignore upper and lower case
++    -j	Same as -1 FIELD -2 FIELD
++    -o	Fields to show: 0 for the one in common, or FILE.FIELD, or "auto"
++    -t	CHAR between fields (default whitespace)
++    -v	Show only the lines of file N that have no match
++    -z	Lines end with NUL, not newline
++    --header	The first lines are headings, join them always
++*/
++
++#define FOR_join
++#include "toys.h"
++
++struct joinline {
++  char *text, **field;
++  int n;
++};
++
++GLOBALS(
++  long two, one;
++  struct arg_list *v;
++  char *t, *o;
++  long j;
++  char *e;
++  struct arg_list *a;
++
++  FILE *fp[2];
++  struct joinline *next;
++  char *was[2], sep;
++  int key[2], autofields[2], all[2], unsorted;
++)
++
++static char *field(struct joinline *l, int n)
++{
++  return n<l->n ? l->field[n] : 0;
++}
++
++static int compare(char *a, char *b)
++{
++  if (!a) a = "";
++  if (!b) b = "";
++
++  return FLAG(i) ? strcasecmp(a, b) : strcmp(a, b);
++}
++
++static void free_line(struct joinline *l)
++{
++  free(l->text);
++  free(l->field);
++  memset(l, 0, sizeof(*l));
++}
++
++// Next line of a file, in TT.next. No text is the end.
++static void next_line(int f)
++{
++  struct joinline *l = TT.next+f;
++  char *s, *end;
++  size_t size = 0;
++  ssize_t len;
++
++  memset(l, 0, sizeof(*l));
++  if (0>=(len = getdelim(&l->text, &size, FLAG(z) ? 0 : '\n', TT.fp[f]))) {
++    free(l->text);
++    l->text = 0;
++    return;
++  }
++  if (!FLAG(z) && l->text[len-1]=='\n') l->text[len-1] = 0;
++  for (s = l->text;;) {
++    if (!TT.sep) {
++      while (isblank(*s)) s++;
++      if (!*s) break;
++      for (end = s; *end && !isblank(*end);) end++;
++    } else if (!(end = strchr(s, TT.sep))) end = s+strlen(s);
++    if (!(l->n&15)) l->field = xrealloc(l->field, (l->n+16)*sizeof(char *));
++    l->field[l->n++] = s;
++    if (!*end) break;
++    *end = 0;
++    s = end+1;
++  }
++
++  // A file that isn't sorted loses lines, so say so
++  s = field(l, TT.key[f]);
++  if (TT.was[f] && !FLAG(nocheck_order) && compare(TT.was[f], s)>0
++    && !(TT.unsorted&(1<<f)))
++  {
++    error_msg("%s is not sorted: %s", toys.optargs[f], s ? s : "");
++    TT.unsorted |= 1<<f;
++  }
++  free(TT.was[f]);
++  TT.was[f] = xstrdup(s ? s : "");
++}
++
++static void show(char *s, int *any)
++{
++  if ((*any)++) xputc(TT.sep ? TT.sep : ' ');
++  xputsn(s && *s ? s : TT.e ? TT.e : "");
++}
++
++static void print_pair(struct joinline *a, struct joinline *b)
++{
++  struct joinline *l[2] = {a, b};
++  char *s, *key = field(a->text ? a : b, TT.key[!a->text]);
++  int any = 0, f, i, n;
++
++  if (TT.o && strcmp(TT.o, "auto")) for (s = TT.o; *s;) {
++    s += strspn(s, " ,");
++    if (!*s) break;
++    if (*s=='0' && s[1]!='.') {
++      show(key, &any);
++      s++;
++      continue;
++    }
++    f = *s-'1';
++    if (f<0 || f>1 || s[1]!='.' || (n = strtol(s+2, &s, 10))<1)
++      error_exit("bad -o");
++    show(field(l[f], n-1), &any);
++  } else {
++    show(key, &any);
++    for (f = 0; f<2; f++) {
++      n = TT.o ? TT.autofields[f] : l[f]->n;
++      for (i = 0; i<n; i++) if (i!=TT.key[f]) show(field(l[f], i), &any);
++    }
++  }
++  xputc(FLAG(z) ? 0 : '\n');
++}
++
++static void alone(int f)
++{
++  struct joinline none = {0};
++
++  if (TT.all[f]) print_pair(f ? &none : TT.next, f ? TT.next+1 : &none);
++  free_line(TT.next+f);
++  next_line(f);
++}
++
++void join_main(void)
++{
++  struct arg_list *al;
++  struct joinline *group = 0, first;
++  int f, n, i, max = 0, only = !!TT.v;
++
++  TT.next = xzalloc(2*sizeof(struct joinline));
++  if (TT.t && !(TT.sep = *TT.t)) TT.sep = '\n';
++  if (TT.t && !strcmp(TT.t, "\\0")) TT.sep = 0;
++  else if (TT.t && TT.t[0] && TT.t[1]) error_exit("-t takes one character");
++  if ((FLAG(1) && TT.one<1) || (FLAG(2) && TT.two<1))
++    error_exit("fields count from 1");
++  TT.key[0] = (TT.one ? TT.one : TT.j ? TT.j : 1)-1;
++  TT.key[1] = (TT.two ? TT.two : TT.j ? TT.j : 1)-1;
++  for (f = 0; f<2; f++) for (al = f ? TT.v : TT.a; al; al = al->next) {
++    n = atoi(al->arg);
++    if (n<1 || n>2) error_exit("-a and -v take 1 or 2");
++    TT.all[n-1] = 1;
++  }
++
++  for (f = 0; f<2; f++) {
++    TT.fp[f] = strcmp(toys.optargs[f], "-") ? xfopen(toys.optargs[f], "r")
++      : stdin;
++    next_line(f);
++    TT.autofields[f] = TT.next[f].n;
++  }
++  if (FLAG(header) && (TT.next[0].text || TT.next[1].text)) {
++    print_pair(TT.next, TT.next+1);
++    for (f = 0; f<2; f++) if (TT.next[f].text) {
++      free_line(TT.next+f);
++      free(TT.was[f]);
++      TT.was[f] = 0;
++      next_line(f);
++    }
++  }
++
++  while (TT.next[0].text && TT.next[1].text) {
++    n = compare(field(TT.next, TT.key[0]), field(TT.next+1, TT.key[1]));
++    if (n) {
++      alone(n>0);
++      continue;
++    }
++
++    // Every line of the one file with every line of the other
++    for (n = 0; TT.next[1].text && !compare(field(TT.next, TT.key[0]),
++      field(TT.next+1, TT.key[1])); n++)
++    {
++      if (n==max) group = xrealloc(group, (max = max*2+8)*sizeof(*group));
++      group[n] = TT.next[1];
++      next_line(1);
++    }
++    do {
++      if (!only) for (i = 0; i<n; i++) print_pair(TT.next, group+i);
++      first = TT.next[0];
++      next_line(0);
++      i = TT.next[0].text && !compare(field(&first, TT.key[0]),
++        field(TT.next, TT.key[0]));
++      free_line(&first);
++    } while (i);
++    while (n) free_line(group+--n);
++  }
++  for (f = 0; f<2; f++) while (TT.next[f].text) alone(f);
++  if (TT.unsorted) toys.exitval = 1;
++}
+diff --git a/toys/other/tree.c b/toys/other/tree.c
+new file mode 100644
+index 0000000..b9bf407
+--- /dev/null
++++ b/toys/other/tree.c
+@@ -0,0 +1,124 @@
++/* tree.c - show folders as a tree
++ *
++ * No standard.
++
++USE_TREE(NEWTOY(tree, "(noreport)(dirsfirst)adfhsL#<1I*P*", TOYFLAG_USR|TOYFLAG_BIN))
++
++config TREE
++  bool "tree"
++  default y
++  help
++    usage: tree [-adfhs] [-L DEPTH] [-I PATTERN] [-P PATTERN] [--dirsfirst] [--noreport] [DIR...]
++
++    Show what's in folders, as a tree.
++
++    -a	All files, also those that start with .
++    -d	Folders only
++    -f	Full path of each file
++    -h	Size of each file, like 2.1K
++    -I	Leave out what matches PATTERN (more than one with |)
++    -L	Only DEPTH folders deep
++    -P	Only files that match PATTERN
++    -s	Size of each file in bytes
++    --dirsfirst	Folders before files
++    --noreport	Don't count files and folders at the end
++*/
++
++#define FOR_tree
++#include "toys.h"
++
++GLOBALS(
++  struct arg_list *P, *I;
++  long L;
++
++  long dirs, files;
++)
++
++static int matches(struct arg_list *al, char *name)
++{
++  char *s, *e, *one;
++  int hit = 0;
++
++  for (; al && !hit; al = al->next) for (s = al->arg; s && !hit; s = e) {
++    if ((e = strchr(s, '|'))) one = xstrndup(s, e++-s);
++    else one = xstrdup(s);
++    hit = !fnmatch(one, name, FNM_PERIOD*!FLAG(a));
++    free(one);
++  }
++
++  return hit;
++}
++
++static int by_name(const void *a, const void *b)
++{
++  struct dirtree *x = *(void **)a, *y = *(void **)b;
++
++  if (FLAG(dirsfirst) && S_ISDIR(x->st.st_mode)!=S_ISDIR(y->st.st_mode))
++    return S_ISDIR(x->st.st_mode) ? -1 : 1;
++
++  return strcmp(x->name, y->name);
++}
++
++static int keep(struct dirtree *new)
++{
++  int dir = S_ISDIR(new->st.st_mode), depth = 0;
++  struct dirtree *up;
++
++  if (!new->parent) return DIRTREE_RECURSE|DIRTREE_SAVE;
++  if (!dirtree_notdotdot(new)) return 0;
++  if ((*new->name=='.' && !FLAG(a)) || (FLAG(d) && !dir)) return 0;
++  if (matches(TT.I, new->name)) return 0;
++  if (TT.P && !dir && !matches(TT.P, new->name)) return 0;
++  for (up = new->parent; up; up = up->parent) depth++;
++
++  return DIRTREE_SAVE|(DIRTREE_RECURSE*(dir && (!TT.L || depth<TT.L)));
++}
++
++static void show(struct dirtree *dt, char *indent)
++{
++  struct dirtree **all, *d;
++  char *s, *in, size[16];
++  int n = 0, i;
++
++  for (d = dt->child; d; d = d->next) n++;
++  all = xmalloc((n+1)*sizeof(*all));
++  for (n = 0, d = dt->child; d; d = d->next) all[n++] = d;
++  qsort(all, n, sizeof(*all), by_name);
++  for (i = 0; i<n; i++) {
++    d = all[i];
++    if (S_ISDIR(d->st.st_mode)) TT.dirs++;
++    else TT.files++;
++    xprintf("%s%s ", indent, i+1<n ? "\u251c\u2500\u2500" : "\u2514\u2500\u2500");
++    if (FLAG(h)) {
++      human_readable(size, d->st.st_size, 0);
++      xprintf("[%4s]  ", size);
++    } else if (FLAG(s)) xprintf("[%11lld]  ", (long long)d->st.st_size);
++    s = FLAG(f) ? dirtree_path(d, 0) : d->name;
++    xputsn(s);
++    if (FLAG(f)) free(s);
++    if (d->symlink) xprintf(" -> %s", d->symlink);
++    xputc('\n');
++    in = xmprintf("%s%s", indent, i+1<n ? "\u2502\u00a0\u00a0 " : "    ");
++    show(d, in);
++    free(in);
++  }
++  free(all);
++}
++
++void tree_main(void)
++{
++  char **dir = *toys.optargs ? toys.optargs : (char *[]){".", 0};
++  struct dirtree *dt;
++
++  for (; *dir; dir++) {
++    xputs(*dir);
++    if (!(dt = dirtree_read(*dir, keep)) || dt==DIRTREE_ABORTVAL) continue;
++    if (!S_ISDIR(dt->st.st_mode)) error_msg("%s: not a folder", *dir);
++    else show(dt, "");
++  }
++  if (!FLAG(noreport)) {
++    xprintf("\n%ld director%s", TT.dirs, TT.dirs==1 ? "y" : "ies");
++    if (!FLAG(d)) xprintf(", %ld file%s", TT.files, TT.files==1 ? "" : "s");
++    xputc('\n');
++  }
++}
+diff --git a/toys/pending/expr.c b/toys/pending/expr.c
+index e56a75b..8c043d9 100644
+--- a/toys/pending/expr.c
++++ b/toys/pending/expr.c
+@@ -44,6 +44,9 @@ config EXPR
+     (str : pattern) yields the initial number of matching bytes. (So
+     "abc : ab" is 2, but "abc : bc" is 0.)
+ 
++    There's also: length STR, substr STR POS LENGTH, index STR CHARS, and
++    match STR REGEX (the same as :).
++
+     Calling expr from a command shell requires a lot of \( or '*' escaping
+     to avoid interpreting shell control characters, vs the shell's "$((1+6/3))".
+ */
+@@ -160,7 +163,7 @@ void eval_op(struct op_def *o, struct value *ret, struct value *rhs)
+ 
+   case SI_TO_I:
+     if (get_int(ret, &a) && get_int(rhs, &b)) { // both are ints
+-      cmp = a - b;
++      cmp = (a > b) - (a < b);
+     } else { // otherwise compare both as strings
+       cmp = strcmp(s = get_str(ret), t = get_str(rhs));
+       if (ret->s != s) free(s);
+@@ -200,6 +203,51 @@ void eval_op(struct op_def *o, struct value *ret, struct value *rhs)
+   }
+ }
+ 
++static void eval_expr(struct value *ret, int min_prec);
++
++static int skip_char(char *s)
++{
++  unsigned c;
++
++  return maxof(1, utf8towc(&c, s, 4));
++}
++
++// length, substr, index and match. Positions count characters, from 1.
++static int function(struct value *ret)
++{
++  char *name = *TT.tok, *s, *t;
++  int which = stridx("lsim", *name), len;
++  long long pos, count, i = 0;
++  struct value v;
++
++  if (!TT.tok[1] || which<0 || strcmp(name, (char *[]){"length", "substr",
++    "index", "match"}[which])) return 0;
++  TT.tok++;
++  eval_expr(&v, 99);
++  s = get_str(&v);
++  if (!which) assign_int(ret, utf8len(s));
++  else if (which==1) {
++    eval_expr(&v, 99);
++    if (!get_int(&v, &pos)) pos = 0;
++    eval_expr(&v, 99);
++    if (!get_int(&v, &count)) count = 0;
++    if (pos<1 || count<1) s = "";
++    for (; *s && i<pos-1; i++) s += skip_char(s);
++    for (t = s, i = 0; *t && i<count; i++) t += skip_char(t);
++    ret->s = TT.delete = xstrndup(s, t-s);
++  } else {
++    eval_expr(&v, 99);
++    t = get_str(&v);
++    if (which==3) re(s, t, ret);
++    else {
++      len = strcspn(s, t);
++      assign_int(ret, s[len] ? utf8len(xstrndup(s, len))+1 : 0);
++    }
++  }
++
++  return 1;
++}
++
+ // Recurive "Precedence Climbing" evaluation of compound expression, setting ret
+ static void eval_expr(struct value *ret, int min_prec)
+ {
+@@ -207,8 +255,9 @@ static void eval_expr(struct value *ret, int min_prec)
+ 
+   if (!*TT.tok) error_exit("need arg @%td", TT.tok-toys.optargs);
+ 
+-  // Everything is infix, so set ret to first value, handling parentheses
+-  if (!strcmp(*TT.tok, "(")) {
++  // Everything else is infix, so set ret to first value, handling parentheses
++  if (function(ret)) TT.tok--;
++  else if (!strcmp(*TT.tok, "(")) {
+     TT.tok++;
+     eval_expr(ret, 1);        // We're inside ( ), so min_prec = 1
+     if (ret->s && !strcmp(ret->s, ")")) error_exit("empty ( )");
+diff --git a/toys/pending/hexdump.c b/toys/pending/hexdump.c
+index 03368a9..d21ef1a 100644
+--- a/toys/pending/hexdump.c
++++ b/toys/pending/hexdump.c
+@@ -30,17 +30,14 @@ config HEXDUMP
+ #include "toys.h"
+ 
+ GLOBALS(
+-    long s, n;
++  long s, n;
+ 
+-    long long len, pos, ppos;
+-    const char *fmt;
+-    unsigned int fn, bc;  // file number and byte count
+-    char linebuf[16];  // line buffer - serves double duty for sqeezing repeat
+-                       // lines and for accumulating full lines accross file
+-                       // boundaries if necessesary.
++  long long pos, skip;
++  char *fmt, line[16], last[16];
++  int len, shown, star;
+ )
+ 
+-const char *make_printable(unsigned char byte) {
++static const char *make_printable(unsigned char byte) {
+   switch (byte) {
+     case '\0': return "\\0";
+     case '\a': return "\\a";
+@@ -53,85 +50,64 @@ const char *make_printable(unsigned char byte) {
+   }
+ }
+ 
+-void do_hexdump(int fd, char *name)
++// Print the line, unless it is the same as the one before
++static void show_line(void)
+ {
+-  unsigned short block, adv, i;
+-  int sl, fs;  // skip line, file size
+-
+-  TT.fn++;  // keep track of how many files have been printed.
+-  // skipp ahead, if necessary skip entire files:
+-  if (FLAG(s) && (TT.s-TT.pos>0)) {
+-    fs = xlseek(fd, 0L, SEEK_END);
+-
+-    if (fs < TT.s) {
+-      TT.pos += fs;
+-      TT.ppos += fs;
+-    } else {
+-      xlseek(fd, TT.s-TT.pos, SEEK_SET);
+-      TT.ppos = TT.s;
+-      TT.pos = TT.s;
++  int i, step = FLAG(b) ? 1 : 2;
++
++  if (!TT.len) return;
++  if (!FLAG(v) && TT.shown && TT.len==16 && !memcmp(TT.line, TT.last, 16)) {
++    if (!TT.star++) xputs("*");
++  } else {
++    TT.star = 0;
++    TT.shown = 1;
++    memcpy(TT.last, TT.line, 16);
++    printf("%0*llx", 7+FLAG(C), TT.pos);
++    if (FLAG(C)) {
++      for (i = 0; i<16; i++) {
++        if (!(i%8)) putchar(' ');
++        if (i<TT.len) printf(" %02x", TT.line[i]);
++        else printf("   ");
++      }
++      printf("  |");
++      for (i = 0; i<TT.len; i++)
++        putchar(TT.line[i]<' ' || TT.line[i]>'~' ? '.' : TT.line[i]);
++      putchar('|');
++    } else for (i = 0; i<TT.len; i += FLAG(c) ? 1 : step) {
++      if (!FLAG(c)) printf(TT.fmt, TT.line[i]
++        |(step==2 && i+1<TT.len ? TT.line[i+1]<<8 : 0));
++      else if (TT.line[i]>=' ' && TT.line[i]<='~') printf("%4c", TT.line[i]);
++      else if (*make_printable(TT.line[i])=='?') printf(" %03o", TT.line[i]);
++      else printf("%4s", make_printable(TT.line[i]));
+     }
++    xputc('\n');
+   }
++  TT.pos += TT.len;
++  TT.len = 0;
++}
+ 
+-  for (sl = 0;
+-       0 < (TT.len = readall(fd, toybuf,
+-                             (TT.n && TT.s+TT.n-TT.pos<16-(TT.bc%16))
+-                                ? TT.s+TT.n-TT.pos : 16-(TT.bc%16)));
+-       TT.pos += TT.len) {
+-    // This block compares the data read from file to the last line printed.
+-    // If they don't match a new line is printed, else the line is skipped.
+-    // If a * has already been printed to indicate a skipped line, printing the
+-    // * is also skipped.
+-    for (i = 0; i < 16 && i < TT.len; i++){
+-      if (FLAG(v) || TT.len < 16 || toybuf[i] != TT.linebuf[i]) goto newline;
+-    }
+-    if (sl == 0) {
+-      printf("*\n");
+-      sl = 1;
++// A line can have the end of one file and the start of the next
++static void do_hexdump(int fd, char *name)
++{
++  long long want;
++  int got;
++
++  for (;;) {
++    if (TT.skip) want = minof(TT.skip, (long long)sizeof(toybuf));
++    else {
++      want = 16-TT.len;
++      if (FLAG(n)) want = minof(want, TT.s+TT.n-TT.pos-TT.len);
+     }
+-    TT.ppos += TT.len;
+-    continue;
+-
+-newline:
+-    memcpy(TT.linebuf+(TT.bc%16), toybuf, TT.len);
+-    TT.bc = TT.bc % 16 + TT.len;
+-    sl = 0;
+-    if (TT.pos + TT.bc == TT.s+TT.n || TT.fn == toys.optc || TT.bc == 16) {
+-      if (!FLAG(C) && !FLAG(c)) {
+-        printf("%07llx", TT.ppos);
+-        adv = FLAG(b) ? 1 : 2;
+-        for (i = 0; i < TT.bc; i += adv) {
+-          block = (FLAG(b) || i == TT.bc-1)
+-            ? TT.linebuf[i] : (TT.linebuf[i] | TT.linebuf[i+1] << 8);
+-          printf(TT.fmt, block);
+-        }
+-      } else if (FLAG(C)) {
+-        printf("%08llx", TT.ppos);
+-        for (i = 0; i < 16; i++) {
+-          if (!(i % 8)) putchar(' ');
+-          if (i < TT.bc) printf(" %02x", TT.linebuf[i]);
+-          else printf("   ");
+-        }
+-        printf("  |");
+-        for (i = 0; i < TT.bc; i++) {
+-          if (TT.linebuf[i] < ' ' || TT.linebuf[i] > '~') putchar('.');
+-          else putchar(TT.linebuf[i]);
+-        }
+-        putchar('|');
+-      } else {
+-        printf("%07llx", TT.ppos);
+-        for (i = 0; i < TT.bc; i++) {
+-          if (TT.linebuf[i] >= ' ' && TT.linebuf[i] <= '~')
+-            printf("%4c", TT.linebuf[i]);
+-          else printf("%4s", make_printable(TT.linebuf[i]));
+-        }
+-      }
+-      putchar('\n');
+-      TT.ppos += TT.bc;
++    if (want<1) break;
++    if (1>(got = readall(fd, TT.skip ? toybuf : TT.line+TT.len, want))) {
++      if (got<0) perror_msg_raw(name);
++      break;
+     }
++    if (TT.skip) {
++      TT.skip -= got;
++      TT.pos += got;
++    } else if ((TT.len += got)==16) show_line();
+   }
+-
+-  if (TT.len < 0) perror_exit("read");
+ }
+ 
+ void hexdump_main(void)
+@@ -141,6 +117,8 @@ void hexdump_main(void)
+   else if FLAG(o) TT.fmt = " %06o";
+   else TT.fmt = " %04x";
+ 
++  TT.skip = TT.s;
+   loopfiles(toys.optargs, do_hexdump);
++  show_line();
+   printf("%0*llx\n", 7+FLAG(C), TT.pos);
+ }
+diff --git a/toys/posix/date.c b/toys/posix/date.c
+index 81e6b7e..31519a8 100644
+--- a/toys/posix/date.c
++++ b/toys/posix/date.c
+@@ -30,6 +30,8 @@ config DATE
+     @UNIXTIME[.FRACTION]      seconds since midnight 1970-01-01
+     YYYY-MM-DD [hh:mm[:ss]]   ISO 8601
+     hh:mm[:ss]                24-hour time today
++    15 Jan 2026, 1/15/2026    and other dates in words, with -d
++    yesterday, next friday, 2026-01-15 +1 month, 3 days ago
+ 
+     All input formats can be followed by fractional seconds, and/or a UTC
+     offset such as -0800.
+@@ -65,6 +67,226 @@ GLOBALS(
+   unsigned nano;
+ )
+ 
++// Is the word one of these (space separated)? Returns which, from 1. If brief is
++// set, "jan" is enough for "january".
++static int which_word(char *word, int len, char *list, int brief)
++{
++  int i, l;
++
++  for (i = 1; *list; i++) {
++    l = strcspn(list, " ");
++    if (len<=l && !strncasecmp(word, list, len)
++      && (len==l || (brief && len>2))) return i;
++    list += l+(list[l]==' ');
++  }
++
++  return 0;
++}
++
++// Dates in words, the way people and other versions of date write them. Returns
++// 0 for what isn't one, which can still be one of the formats of xparsedate().
++static int words_date(char *str, time_t *t)
++{
++  char *units = "second minute hour day week fortnight month year seconds "
++    "minutes hours days weeks fortnights months years sec min secs mins",
++    *months = "january february march april may june july august september "
++    "october november december", *days = "sunday monday tuesday wednesday "
++    "thursday friday saturday", *s = str, *e;
++  long add[8] = {0}, n, a, b, c;
++  int date = 0, time = 0, zone = 0, day = -1, dayno = 0, rel = 0, year = 0, len,
++    i, num, used, offset = 0, minus;
++  struct tm tm;
++
++  localtime_r(t, &tm);
++  while (*s) {
++    if (isspace(*s) || *s==',') {
++      s++;
++      continue;
++    }
++
++    // [+-]number
++    num = minus = 0;
++    n = 1;
++    if (isdigit(*s) || ((*s=='+' || *s=='-') && isdigit(s[1+strspn(s+1," ")]))) {
++      char *digits = s;
++
++      used = 0;
++      if (3<=sscanf(s, "%4ld-%2ld-%2ld%n", &a, &b, &c, &used) && used
++        && isdigit(*s) && (s[4]=='-'))
++      {
++        if (date++) return 0;
++        tm.tm_year = a-1900, tm.tm_mon = b-1, tm.tm_mday = c, year = 1;
++        s += used;
++        if ((*s=='T' || *s=='t') && isdigit(s[1])) s++;
++        continue;
++      }
++      if (isdigit(*s) && 2<=sscanf(s, "%2ld/%2ld%n", &a, &b, &used) && used) {
++        if (date++) return 0;
++        tm.tm_mon = a-1, tm.tm_mday = b;
++        s += used;
++        if (*s=='/') {
++          a = strtol(s+1, &e, 10);
++          if (e-s-1==2) a += a<69 ? 2000 : 1900;
++          else if (e-s-1!=4) return 0;
++          tm.tm_year = a-1900, year = 1;
++          s = e;
++        }
++        continue;
++      }
++      if (isdigit(*s) && 2<=sscanf(s, "%2ld:%2ld%n", &a, &b, &used) && used) {
++        if (time++) return 0;
++        s += used;
++        c = 0;
++        if (*s==':') {
++          if (!isdigit(s[1])) return 0;
++          c = strtol(s+1, &s, 10);
++          if (*s=='.') return 0;  // xparsedate() knows about fractions
++        }
++        tm.tm_hour = a, tm.tm_min = b, tm.tm_sec = c;
++am:
++        e = s+strspn(s, " ");
++        if (tolower(e[1])=='m' && strchr("aApP", *e) && *e && !isalpha(e[2])) {
++          if (!tm.tm_hour || tm.tm_hour>12) return 0;
++          tm.tm_hour = tm.tm_hour%12+12*(tolower(*e)=='p');
++          s = e+2;
++        }
++        if (tm.tm_hour>23 || tm.tm_min>59 || tm.tm_sec>60) return 0;
++        continue;
++      }
++      minus = *s=='-';
++      num = 1+!isdigit(*s);
++      if (num==2) s += 1+strspn(s+1, " ");
++      digits = s;
++      n = strtol(s, &s, 10);
++      len = s-digits;
++      if (minus) n = -n;
++
++      // A time zone comes after the time, and has no unit after it
++      e = s+strspn(s, " ");
++      if (num==2 && time && !zone && !isalpha(*e) && (len==2 || len==4)) {
++        a = labs(n);
++        if (len==2) a *= 100;
++        if (len==2 && *s==':' && isdigit(s[1])) a += strtol(s+1, &s, 10);
++        offset = (a/100*3600+a%100*60)*(minus ? -1 : 1);
++        zone++;
++        continue;
++      }
++      if (num==1) {
++        if (len==8 && !date) {  // YYYYMMDD
++          date++, year++;
++          tm.tm_year = n/10000-1900, tm.tm_mon = n/100%100-1, tm.tm_mday = n%100;
++          continue;
++        }
++        if (tolower(e[1])=='m' && *e && strchr("aApP", *e) && !isalpha(e[2])) {
++          if (time++) return 0;
++          tm.tm_hour = n, tm.tm_min = tm.tm_sec = 0;
++          goto am;
++        }
++        if ((i = strcspn(e, " ,-0123456789")) && which_word(e, i, months, 1)) {
++          if (date++) return 0;
++          tm.tm_mday = n;
++          tm.tm_mon = which_word(e, i, months, 1)-1;
++          s = e+i;
++          s += *s=='-';
++          e = s+strspn(s, " ,");
++          if (isdigit(*e) && (len = strspn(e, "0123456789"))==4 && e[4]!=':')
++            tm.tm_year = strtol(e, &s, 10)-1900, year = 1;
++          continue;
++        }
++        if (len==4 && date && !year) {
++          tm.tm_year = n-1900, year = 1;
++          continue;
++        }
++      }
++      s = e;
++      if (!isalpha(*s)) return 0;
++    }
++
++    // A word
++    if (!(len = strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")))
++      return 0;
++    if (!num && (i = which_word(s, len, "last this next", 0))) {
++      e = s+len;
++      if (*e!=' ') return 0;
++      n = i-2;
++      num = 3;
++      s = e+strspn(e, " ");
++      len = strcspn(s, " ,+-");
++    }
++    if ((i = which_word(s, len, units, 0))) {
++      if (i>16) i = (i-17)%2+1;
++      i = (i-1)%8;
++      rel++;
++      add[i] += n;
++      s += len;
++      e = s+strspn(s, " ");
++      if (!strncasecmp(e, "ago", 3) && !isalpha(e[3])) {
++        if (n) add[i] -= 2*n;
++        s = e+3;
++      }
++      continue;
++    }
++    if ((i = which_word(s, len, days, 1)) && (num==3 || !num)) {
++      if (day!=-1) return 0;
++      day = i-1;
++      dayno = num ? n : 0;
++      s += len;
++      s += *s=='.';
++      continue;
++    }
++    if (num) return 0;
++    if ((i = which_word(s, len, months, 1))) {
++      if (date++) return 0;
++      tm.tm_mon = i-1;
++      s += len;
++      s += strspn(s, " .");
++      if (!isdigit(*s)) return 0;
++      n = strtol(s, &e, 10);
++      if (e-s>2) return 0;
++      tm.tm_mday = n;
++      s = e;
++      e = s+strspn(s, " ,");
++      if (isdigit(*e) && strspn(e, "0123456789")==4 && e[4]!=':')
++        tm.tm_year = strtol(e, &s, 10)-1900, year = 1;
++      continue;
++    }
++    if (len==3 && !strncasecmp(s, "now", 3)) rel++;
++    else if (len==5 && !strncasecmp(s, "today", 5)) rel++;
++    else if (len==9 && !strncasecmp(s, "yesterday", 9)) rel++, add[3]--;
++    else if (len==8 && !strncasecmp(s, "tomorrow", 8)) rel++, add[3]++;
++    else if ((len==1 && toupper(*s)=='Z') || (len==3
++      && (!strncasecmp(s, "utc", 3) || !strncasecmp(s, "gmt", 3))))
++    {
++      if (zone++) return 0;
++    } else return 0;
++    s += len;
++  }
++  if (!date && !time && day==-1 && !rel) return 0;
++  if (tm.tm_mon<0 || tm.tm_mon>11 || tm.tm_mday<1 || tm.tm_mday>31) return 0;
++
++  // A date is the start of that day, unless there's a time too
++  if ((date || day!=-1) && !time) tm.tm_hour = tm.tm_min = tm.tm_sec = 0;
++  if (date) {
++    struct tm same = tm;
++
++    // The 31st of a short month isn't a date
++    same.tm_hour = 12;
++    same.tm_isdst = -1;
++    mktime(&same);
++    if (same.tm_mday!=tm.tm_mday) xvali_date(0, str);
++  } else if (day!=-1) tm.tm_mday += (day-tm.tm_wday+7)%7
++    +7*(dayno-(dayno>0 && day!=tm.tm_wday));
++  if (time) TT.nano = 0;
++  tm.tm_year += add[7];
++  tm.tm_mon += add[6];
++  tm.tm_mday += add[3]+7*add[4]+14*add[5];
++  tm.tm_isdst = -1;
++  *t = zone ? timegm(&tm)-offset : mktime(&tm);
++  *t += add[0]+60*add[1]+3600*add[2];
++
++  return 1;
++}
++
+ // Handles any leading `TZ="blah" ` in the input string.
+ static void parse_date(char *str, time_t *t)
+ {
+@@ -83,7 +305,7 @@ static void parse_date(char *str, time_t *t)
+     tzset();
+   }
+   time(t);
+-  xparsedate(str, t, &TT.nano, 1);
++  if (!words_date(str, t)) xparsedate(str, t, &TT.nano, 1);
+   if (new_tz) {
+     if (old_tz) setenv("TZ", old_tz, 1);
+     else unsetenv("TZ");
+diff --git a/toys/posix/grep.c b/toys/posix/grep.c
+index eeaff60..376ff36 100644
+--- a/toys/posix/grep.c
++++ b/toys/posix/grep.c
+@@ -7,7 +7,7 @@
+  * Posix doesn't even specify -r: too many deviations to document.
+  * TODO: -i is only ascii case insensitive, not unicode.
+ 
+-USE_GREP(NEWTOY(grep, "(line-buffered)(color):;(exclude-dir)*S(exclude)*M(include)*ZzEFHIab(byte-offset)h(no-filename)ino(only-matching)rRsvwc(count)L(files-without-match)l(files-with-matches)q(quiet)(silent)e*f*C#B#A#m#x[!wx][!EF]", TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
++USE_GREP(NEWTOY(grep, "(line-buffered)(color):;(exclude-dir)*S(exclude)*M(include)*ZzEFHIab(byte-offset)h(no-filename)ino(only-matching)rRsvwc(count)L(files-without-match)l(files-with-matches)q(quiet)(silent)e*f*C#B#A#m#xP(perl-regexp)[!EFP]", TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
+ USE_EGREP(OLDTOY(egrep, grep, TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
+ USE_FGREP(OLDTOY(fgrep, grep, TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
+ 
+@@ -15,7 +15,7 @@ config GREP
+   bool "grep"
+   default y
+   help
+-    usage: grep [-abcEFHhIiLlnoqrsvwxZz] [-ABC NUM] [-m MAX] [-e REGEX]... [-MS PATTERN]... [-f REGFILE]... [FILE]...
++    usage: grep [-abcEFHhIiLlnoPqrsvwxZz] [-ABC NUM] [-m MAX] [-e REGEX]... [-MS PATTERN]... [-f REGFILE]... [FILE]...
+ 
+     Show lines matching regular expressions. If no -e, first argument is
+     regular expression to match. With no files (or "-" filename) read stdin.
+@@ -31,6 +31,7 @@ config GREP
+     match type:
+     -A  Show NUM lines after     -B  Show NUM lines before match
+     -C  NUM lines context (A+B)  -E  extended regex syntax
++    -P  Perl's regex syntax
+     -F  fixed (literal match)    -a  always text (not binary)
+     -i  case insensitive         -m  match MAX many lines
+     -v  invert match             -w  whole word (implies -E)
+@@ -59,6 +60,7 @@ config FGREP
+ 
+ #define FOR_grep
+ #include "toys.h"
++#include "lib/perlre.h"
+ 
+ GLOBALS(
+   long m, A, B, C;
+@@ -75,6 +77,7 @@ struct reg {
+   struct reg *next, *prev;
+   int rc;
+   regex_t r;
++  struct perlre *p;
+   regmatch_t m;
+ };
+ 
+@@ -110,6 +113,18 @@ static int matchw(char *line, char *start, long so, long eo)
+   return 1;
+ }
+ 
++// Like regexec0(), but it can look at what comes before start
++static int perlexec(struct reg *shoe, char *line, long len, char *start)
++{
++  int rc = perlre_find(shoe->p, line, len, start-line, &shoe->m);
++
++  if (rc<0) error_exit("pattern takes too long to match");
++  shoe->m.rm_so -= start-line;
++  shoe->m.rm_eo -= start-line;
++
++  return !rc;
++}
++
+ // Show matches in one file
+ static void do_grep(int fd, char *name)
+ {
+@@ -208,8 +223,9 @@ got:
+           shoe->m.rm_so -= move;
+           shoe->m.rm_eo -= move;
+           if (!matched || shoe->m.rm_so<0)
+-            shoe->rc = regexec0(&shoe->r, start, ulen-(start-line), 1,
+-                                &shoe->m, start==line ? 0 : REG_NOTBOL);
++            shoe->rc = FLAG(P) ? perlexec(shoe, line, ulen, start) :
++              regexec0(&shoe->r, start, ulen-(start-line), 1, &shoe->m,
++                start==line ? 0 : REG_NOTBOL);
+         }
+ 
+         if (!matchw(line, start, shoe->m.rm_so, shoe->m.rm_eo)) continue;
+@@ -403,7 +419,7 @@ static void parse_regex(void)
+   for (last = &TT.e; *last;) {
+     // Can we use the fast path?
+     s = (*last)->arg;
+-    if ('.'!=*s && !FLAG(F) && strcmp(s, "^$")) for (; *s; s++) {
++    if ('.'!=*s && !FLAG(F) && !FLAG(P) && strcmp(s, "^$")) for (; *s; s++) {
+       if (*s=='\\') {
+         if (!s[1] || !strchr(special, *++s)) break;
+         if (!FLAG(E) && *s=='(') break;
+@@ -416,7 +432,15 @@ static void parse_regex(void)
+       struct reg *shoe;
+ 
+       dlist_add_nomalloc(&TT.reg, (void *)(shoe = xmalloc(sizeof(struct reg))));
+-      xregcomp(&shoe->r, (*last)->arg, REG_EXTENDED*FLAG(E)|REG_ICASE*FLAG(i));
++      if (FLAG(P)) {
++        char *err, *pat = (*last)->arg;
++
++        if (FLAG(x)) pat = xmprintf("^(?:%s)$", pat);
++        else if (FLAG(w)) pat = xmprintf("(?<!\\w)(?:%s)(?!\\w)", pat);
++        if (!(shoe->p = perlre_new(pat, FLAG(i), FLAG(z), &err)))
++          error_exit("%s: %s", err, (*last)->arg);
++      } else xregcomp(&shoe->r, (*last)->arg,
++        REG_EXTENDED*FLAG(E)|REG_ICASE*FLAG(i));
+       al = *last;
+       *last = (*last)->next;
+       free(al);
+@@ -496,7 +520,8 @@ void grep_main(void)
+ 
+   TT.fixed = xzalloc(256*sizeof(*TT.fixed));
+ 
+-  if (FLAG(color) && (!TT.color || !strcmp(TT.color, "auto")) && !isatty(1))
++  if (FLAG(color) && ((!TT.color || !strcmp(TT.color, "auto")) ? !isatty(1)
++    : *TT.color=='n'))
+     toys.optflags &= ~FLAG_color;
+ 
+   if (FLAG(color)) {
+diff --git a/toys/posix/head.c b/toys/posix/head.c
+index a7f19e9..0292246 100644
+--- a/toys/posix/head.c
++++ b/toys/posix/head.c
+@@ -6,7 +6,7 @@
+  *
+  * Deviations from posix: -c
+ 
+-USE_HEAD(NEWTOY(head, "?n(lines)#<0=10c(bytes)#<0qv[-nc]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
++USE_HEAD(NEWTOY(head, "?n(lines)#=10c(bytes)#qv[-nc]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
+ 
+ config HEAD
+   bool "head"
+@@ -17,8 +17,8 @@ config HEAD
+     Copy first lines from files to stdout. If no files listed, copy from
+     stdin. Filename "-" is a synonym for stdin.
+ 
+-    -n	Number of lines to copy
+-    -c	Number of bytes to copy
++    -n	Number of lines to copy (-NUM: all but the last NUM)
++    -c	Number of bytes to copy (-NUM: all but the last NUM)
+     -q	Never print headers
+     -v	Always print headers
+ */
+@@ -32,6 +32,41 @@ GLOBALS(
+   int file_no;
+ )
+ 
++// Copy all but the last so many lines or bytes
++static void but_last(int fd, char *name, long count, int bytes)
++{
++  long len = 0, max = 0, got, i;
++  char *buf = 0;
++
++  for (;;) {
++    if (max-len<65536) buf = xrealloc(buf, max = max*2+131072);
++    if (1>(got = read(fd, buf+len, max-len))) break;
++    len += got;
++    if (bytes) {
++      if (len>count) {
++        xwrite(1, buf, len-count);
++        memmove(buf, buf+len-count, count);
++        len = count;
++      }
++    } else if (len>max/2) {
++      // What comes before the last lines won't be needed any more
++      for (i = len-(buf[len-1]=='\n'), got = count; i; i--)
++        if (buf[i-1]=='\n' && !--got) break;
++      if (i && i>len/2) {
++        xwrite(1, buf, i);
++        memmove(buf, buf+i, len -= i);
++      }
++    }
++  }
++  if (got<0) perror_msg_raw(name);
++  if (!bytes && len) {
++    for (i = len-(buf[len-1]=='\n'), got = count; i; i--)
++      if (buf[i-1]=='\n' && !--got) break;
++    xwrite(1, buf, i);
++  }
++  free(buf);
++}
++
+ static void do_head(int fd, char *name)
+ {
+   long i = 0, len = 0, lines = TT.n, bytes = TT.c;
+@@ -42,6 +77,12 @@ static void do_head(int fd, char *name)
+     xprintf("==> %s <==\n", name);
+   }
+ 
++  if ((FLAG(c) ? bytes : lines)<0) {
++    but_last(fd, name, -(FLAG(c) ? bytes : lines), FLAG(c));
++    TT.file_no++;
++    return;
++  }
++
+   while (FLAG(c) ? bytes : lines) {
+     len = read(fd, toybuf, sizeof(toybuf));
+     if (len<0) perror_msg_raw(name);
+@@ -63,12 +104,15 @@ static void do_head(int fd, char *name)
+ 
+ void head_main(void)
+ {
+-  char *arg = *toys.optargs;
++  char *arg = *toys.optargs, **ss;
+ 
+   // handle old "-42" style arguments
+   if (arg && *arg == '-' && arg[1]) {
+     TT.n = atolx(arg+1);
+     toys.optc--;
+   } else arg = 0;
++  // -n -0 is all but the last 0, so everything
++  if (!TT.n) for (ss = toys.argv+1; *ss; ss++) if (!strcmp(*ss, "-n-0")
++    || (!strcmp(*ss, "-n") && ss[1] && !strcmp(ss[1], "-0"))) TT.n = LONG_MAX;
+   loopfiles(toys.optargs+!!arg, do_head);
+ }
+diff --git a/toys/posix/sed.c b/toys/posix/sed.c
+index 0858849..9a8ba1c 100644
+--- a/toys/posix/sed.c
++++ b/toys/posix/sed.c
+@@ -102,7 +102,9 @@ config SED
+       s/S/R/F    Search for regex S replace match with R using flags F. Delimiter
+                  is anything but \n or \, escape with \ to use in S or R. Printf
+                  escapes work. Unescaped & in R becomes full matched text, \1
+-                 through \9 = parenthetical subexpression from S. \ at end of
++                 through \9 = parenthetical subexpression from S. \U and \L turn
++                 what follows to upper or lower case until \E, \u and \l only
++                 the next character. \ at end of
+                  line appends next line of SCRIPT. The flags in F are:
+                  [0-9]    A number N, substitute only Nth match
+                  g        Global, substitute all matches
+@@ -220,6 +222,25 @@ static void *get_regex(void *command, int offset)
+   return TT.lastregex = offset+(char *)command;
+ }
+ 
++// \U and \L for some text, and \u or \l for its first letter. Letters that would
++// need more or less room stay what they are.
++static void recase(char *s, int len, int casing, int once)
++{
++  unsigned c, d;
++  char buf[8];
++  int n;
++
++  for (; len>0 && (casing=='U' || casing=='L' || once); s += n, len -= n) {
++    if (1>(n = utf8towc(&c, s, len))) n = 1;
++    else {
++      d = once ? once : casing;
++      d = d=='U' || d=='u' ? towupper(c) : d=='L' || d=='l' ? towlower(c) : c;
++      if (d!=c && wctoutf8(buf, d)==n) memcpy(s, buf, n);
++    }
++    once = 0;
++  }
++}
++
+ // Apply pattern to line from input file
+ static void sed_line(char **pline, long plen)
+ {
+@@ -469,7 +490,7 @@ static void sed_line(char **pline, long plen)
+       regmatch_t *match = (void *)toybuf;
+       regex_t *reg = get_regex(command, command->arg1);
+       int mflags = 0, count = 0, l2used = 0, zmatch = 1, l2l = len, l2old = 0,
+-        bonk = 0, mlen, off, newlen;
++        bonk = 0, mlen, off, newlen, cased, casing, once;
+ 
+       // Skip suppressed --tarxform types
+       if (TT.xftype && (command->sflags & (SFLAG_R<<stridx("rsh", TT.xftype))));
+@@ -509,12 +530,12 @@ static void sed_line(char **pline, long plen)
+ 
+         // newlen = strlen(new) but with \1 and & and printf escapes
+         for (off = newlen = 0; new[off]; off++) {
+-          int cc = -1;
++          int cc = -1, esc = 0;
+ 
+           if (new[off] == '&') cc = 0;
+-          else if (new[off] == '\\') cc = new[++off] - '0';
++          else if (new[off] == '\\') esc = 1, cc = new[++off] - '0';
+           if (cc < 0 || cc > 9) {
+-            newlen++;
++            if (!esc || !strchr("ULEul", new[off])) newlen++;
+             continue;
+           }
+           newlen += match[cc].rm_eo-match[cc].rm_so;
+@@ -535,9 +556,19 @@ static void sed_line(char **pline, long plen)
+         }
+ 
+         // copy in new replacement text
++        cased = casing = once = 0;
+         for (off = mlen = 0; new[off]; off++) {
+           int cc = 0, ll;
+ 
++          if (new[off] == '\\' && new[off+1] && strchr("ULEul", new[off+1])) {
++            recase(l2+l2used+cased, mlen-cased, casing, once);
++            if (mlen != cased) once = 0;
++            cased = mlen;
++            if (strchr("ul", new[++off])) once = new[off];
++            else casing = new[off];
++
++            continue;
++          }
+           if (new[off] == '\\') {
+             cc = new[++off] - '0';
+             if (cc<0 || cc>9) {
+@@ -558,6 +589,7 @@ static void sed_line(char **pline, long plen)
+             mlen += ll;
+           }
+         }
++        recase(l2+l2used+cased, mlen-cased, casing, once);
+         l2used += newlen;
+         rline += match[0].rm_eo;
+ 
+@@ -697,7 +729,8 @@ static void do_sed_file(int fd, char *name)
+ // returns processed copy of string (0 if error), *pstr advances to next
+ // unused char. if delim (or *delim) is 0 uses/saves starting char as delimiter
+ // if regxex, ignore delimiter in [ranges]
+-static char *unescape_delimited_string(char **pstr, char *delim)
++// \b is a backspace, but the edge of a word in a regex
++static char *unescape_delimited_string(char **pstr, char *delim, int regex)
+ {
+   char *to, *from, mode = 0, d;
+ 
+@@ -743,6 +776,7 @@ static char *unescape_delimited_string(char **pstr, char *delim)
+       else {
+         char c = unescape(from[1]);
+ 
++        if (c=='\b' && regex) c = 0;
+         if (c) {
+           *(to++) = c;
+           from+=2;
+@@ -834,7 +868,7 @@ static void parse_pattern(char **pline, long len)
+       } else if (*line == '/' || *line == '\\') {
+         char *s = line;
+ 
+-        if (!(s = unescape_delimited_string(&line, 0))) goto error;
++        if (!(s = unescape_delimited_string(&line, 0, 1))) goto error;
+         if (!*s) command->rmatch[i] = 0;
+         else {
+           xregcomp((void *)reg, s, REG_EXTENDED*FLAG(r));
+@@ -879,7 +913,7 @@ static void parse_pattern(char **pline, long len)
+ 
+       // get pattern (just record, we parse it later)
+       command->arg2 = reg - (char *)command;
+-      if (!(TT.remember = unescape_delimited_string(&line, &delim)))
++      if (!(TT.remember = unescape_delimited_string(&line, &delim, 1)))
+         goto error;
+ 
+       reg += sizeof(regex_t);
+@@ -986,13 +1020,13 @@ writenow:
+       char *s, delim = 0;
+       int len;
+ 
+-      if (!(s = unescape_delimited_string(&line, &delim))) goto error;
++      if (!(s = unescape_delimited_string(&line, &delim, 0))) goto error;
+       command->arg1 = reg-(char *)command;
+       len = strlen(s);
+       reg = extend_string((void *)&command, s, reg-(char *)command, len);
+       free(s);
+       command->arg2 = reg-(char *)command;
+-      if (!(s = unescape_delimited_string(&line, &delim))) goto error;
++      if (!(s = unescape_delimited_string(&line, &delim, 0))) goto error;
+       if (len != strlen(s)) goto error;
+       reg = extend_string((void *)&command, s, reg-(char*)command, len);
+       free(s);
+diff --git a/toys/posix/xargs.c b/toys/posix/xargs.c
+index ac8aa5b..78bec9d 100644
+--- a/toys/posix/xargs.c
++++ b/toys/posix/xargs.c
+@@ -5,17 +5,14 @@
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/xargs.html
+  *
+  * TODO: Rich's whitespace objection, env size isn't fixed anymore.
+- * TODO: -I	Insert mode
+- * TODO: -L	Max number of lines of input per command
+- * TODO: -x	Exit if can't fit everything in one command
+ 
+-USE_XARGS(NEWTOY(xargs, "^(process-slot-var):a:E:P#<0(null)=1optr(no-run-if-empty)n#<1(max-args)s#0[!0E]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_XARGS(NEWTOY(xargs, "^(process-slot-var):a(arg-file):E:P(max-procs)#<0=1opt(verbose)r(no-run-if-empty)n(max-args)#<1s(max-chars)#L(max-lines)#<1I(replace):d(delimiter):x(exit)0(null)[!0E][!0d][-InL]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config XARGS
+   bool "xargs"
+   default y
+   help
+-    usage: xargs [-0Pprt] [-snE STR] [-a FILE] COMMAND...
++    usage: xargs [-0oprtx] [-dEI STR] [-nLPs NUM] [-a FILE] COMMAND...
+ 
+     Run command line one or more times, appending arguments from stdin.
+ 
+@@ -23,7 +20,10 @@ config XARGS
+ 
+     -0	Each argument is NULL terminated, no whitespace or quote processing
+     -a FILE	Read arguments from FILE, don't close stdin
++    -d CHAR	Each argument ends with CHAR, no whitespace or quote processing
+     -E	Stop at line matching string
++    -I STR	Run COMMAND once per line, with the line in place of each STR
++    -L	Max number of lines of input per command
+     -n	Max number of arguments per command
+     -o	Open tty for COMMAND's stdin (default /dev/null)
+     -P	Parallel processes (default 1)
+@@ -31,6 +31,7 @@ config XARGS
+     -r	Don't run with empty input (otherwise always run command once)
+     -s	Size in bytes per command line
+     -t	Trace, print command line to stderr
++    -x	Exit if a command line would be too long
+ 
+     --process-slot-var NAME	Set environment variable NAME in children
+ */
+@@ -39,15 +40,38 @@ config XARGS
+ #include "toys.h"
+ 
+ GLOBALS(
+-  long s, n, P;
++  char *d, *I;
++  long L, s, n, P;
+   char *E, *a, *process_slot_var;
+ 
+   long entries, bytes, np;
+   char delim;
+   FILE *tty;
+   pid_t *pids;
++  int slot;
+ )
+ 
++// Skips an argument in whitespace separated text, and with quotes off if fill
++// is set, puts it at *fill (and advances that).
++static char *skip_arg(char *s, char **fill)
++{
++  char *to = fill ? *fill : 0, quote = 0;
++
++  for (; *s && (quote || !isspace(*s)); s++) {
++    if (quote ? *s==quote : *s=='"' || *s=='\'') {
++      quote = quote ? 0 : *s;
++      continue;
++    }
++    if (!quote && *s=='\\' && s[1]) s++;
++    if (to) *to++ = *s;
++  }
++  if (quote) error_exit("unmatched %s quote; -0 or -d takes quotes as they are",
++    quote=='"' ? "double" : "single");
++  if (fill) *fill = to;
++
++  return s;
++}
++
+ // If !entry count TT.bytes and TT.entries, stopping at max.
+ // Otherwise, fill out entry[].
+ 
+@@ -59,7 +83,7 @@ GLOBALS(
+ static char *handle_entries(char *data, char **entry)
+ {
+   if (TT.delim) {
+-    char *save, *ss, *s;
++    char *save, *ss, *s, *to;
+ 
+     // Chop up whitespace delimited string into args
+     for (s = data; *s; TT.entries++) {
+@@ -70,15 +94,14 @@ static char *handle_entries(char *data, char **entry)
+ 
+       // Specifying -s can cause "argument too long" errors.
+       if (!FLAG(s)) TT.bytes += sizeof(void *)+1;
+-      for (;;) {
+-        if (++TT.bytes >= TT.s) return save;
+-        if (!*s || isspace(*s)) break;
+-        s++;
+-      }
++      s = skip_arg(s, 0);
++      if ((TT.bytes += s+1-save) >= TT.s) return save;
+       if (TT.E && strstart(&ss, TT.E) && ss == s) return (char *)2;
+       if (entry) {
+-        entry[TT.entries] = save;
+-        if (*s) *s++ = 0;
++        entry[TT.entries] = to = save;
++        s = skip_arg(save, &to);
++        if (*s) s++;
++        *to = 0;
+       }
+     }
+ 
+@@ -125,10 +148,101 @@ static void waitchild(int options)
+   else if (i) toys.exitval = 123;
+ }
+ 
++// Run command when there's a free slot
++static pid_t run_command(char **out)
++{
++  pid_t pid;
++  int i;
++
++  if (FLAG(p) || FLAG(t)) {
++    for (i = 0; out[i]; ++i) fprintf(stderr, " %s"+!i, out[i]);
++    if (FLAG(p)) {
++      fprintf(stderr, "?");
++      if (!TT.tty) TT.tty = xfopen("/dev/tty", "re");
++      if (!fyesno(TT.tty, 0)) return 0;
++    } else fprintf(stderr, "\n");
++  }
++
++  TT.np++;
++  for (TT.slot = 0; TT.slot < TT.P && TT.pids[TT.slot]; ++TT.slot);
++
++  if (!(pid = XVFORK())) {
++    if (!TT.a) close(0);
++    if (TT.process_slot_var)
++      xsetenv(xmprintf("%s=%d", TT.process_slot_var, TT.slot), 0);
++    xopen_stdio(FLAG(o) ? "/dev/tty" : "/dev/null", O_RDONLY|O_CLOEXEC);
++    xexec(out);
++  }
++  if (TT.pids) TT.pids[TT.slot] = pid;
++
++  return pid;
++}
++
++// Read up to the delimiter, which isn't part of the result. 0 if there's no more
++static char *next_line(FILE *fp)
++{
++  char *data = 0;
++  size_t l = 0;
++  ssize_t len = getdelim(&data, &l, TT.d ? *TT.d : TT.delim, fp);
++
++  if (len<0) {
++    free(data);
++
++    return 0;
++  }
++  if (len && (TT.d || FLAG(I)) && data[len-1]==(TT.d ? *TT.d : TT.delim))
++    data[len-1] = 0;
++
++  return data;
++}
++
++// -I: one command per line
++static void replace_mode(FILE *fp)
++{
++  char *line, *s, *to, *at, **out = xzalloc((toys.optc+1)*sizeof(char *));
++  long i, len = strlen(TT.I);
++
++  if (!len) error_exit("-I needs a string");
++  while ((line = next_line(fp))) {
++    s = line;
++    if (TT.delim) {
++      while (isspace(*s)) s++;
++      // Only quotes end here, spaces are part of the line
++      for (at = to = s; *at;) {
++        at = skip_arg(at, &to);
++        while (isspace(*at)) *to++ = *at++;
++      }
++      *to = 0;
++    }
++    if (TT.delim && TT.E && !strcmp(s, TT.E)) break;
++    if (!*s && TT.delim) {
++      free(line);
++      continue;
++    }
++    for (i = 0; i<toys.optc; i++) {
++      char *arg = toys.optargs[i], *new = xstrdup(""), *old;
++
++      while ((at = strstr(arg, TT.I))) {
++        new = xmprintf("%s%.*s%s", old = new, (int)(at-arg), arg, s);
++        free(old);
++        arg = at+len;
++      }
++      out[i] = xmprintf("%s%s", new, arg);
++      free(new);
++    }
++    if (TT.np) waitchild(WNOHANG*!(TT.np==TT.P));
++    if (toys.exitval==124) break;
++    run_command(out);
++    for (i = 0; i<toys.optc; i++) free(out[i]);
++    free(line);
++  }
++  free(out);
++}
++
+ void xargs_main(void)
+ {
+   struct double_list *dlist = 0, *dtemp;
+-  int entries, bytes, slot, done = 0;
++  int entries, bytes, lines, done = 0;
+   char *data = 0, **out = 0;
+   pid_t pid = 0;
+   FILE *args_fp = TT.a ? xfopen(TT.a, "re") : stdin;
+@@ -144,6 +258,14 @@ void xargs_main(void)
+   if (!FLAG(s)) TT.s = sysconf(_SC_ARG_MAX) - environ_bytes() - 4096;
+ 
+   TT.delim = '\n'*!FLAG(0);
++  if (TT.d) {
++    // An escape like \t, or one character
++    char *s = TT.d;
++
++    *(TT.d = xzalloc(2)) = unescape2(&s, 0);
++    if (*s) error_exit("bad -d '%s'", s);
++    TT.delim = 0;
++  }
+ 
+   // If no optargs, call echo.
+   if (!toys.optc) {
+@@ -159,6 +281,11 @@ void xargs_main(void)
+ 
+   if (TT.P) TT.pids = xzalloc(sizeof(pid_t) * TT.P);
+ 
++  if (TT.I) {
++    replace_mode(args_fp);
++    done = 1;
++  }
++
+   // Loop through exec chunks.
+   while (data || !done) {
+     TT.entries = 0;
+@@ -173,20 +300,18 @@ void xargs_main(void)
+     out = 0;
+ 
+     // Loop reading input
+-    for (;;) {
++    for (lines = 0;;) {
+       // Read line
+-      if (!data) {
+-        size_t l = 0;
+-
+-        if (getdelim(&data, &l, TT.delim, args_fp)<0) {
+-          data = 0;
+-          done++;
+-          break;
+-        }
++      if (!data && !(data = next_line(args_fp))) {
++        done++;
++        break;
+       }
+       dlist_add(&dlist, data);
+       // Count data used
+-      if (!(data = handle_entries(data, 0))) continue;
++      if (!(data = handle_entries(data, 0))) {
++        if (TT.L && TT.entries && ++lines==TT.L) break;
++        continue;
++      }
+       if (data == (char *)2) done++;
+       if ((unsigned long)data <= 2) data = 0;
+       else data = xstrdup(data);
+@@ -194,6 +319,8 @@ void xargs_main(void)
+       break;
+     }
+ 
++    if (FLAG(x) && data && (!TT.n || TT.entries<TT.n))
++      error_exit("argument list too long");
+     if (!TT.entries) {
+       if (data) error_exit("argument too long");
+       if (pid || FLAG(r)) break;
+@@ -208,28 +335,7 @@ void xargs_main(void)
+     for (dtemp = dlist; dtemp; dtemp = dtemp->next)
+       handle_entries(dtemp->data, out+entries);
+ 
+-    if (FLAG(p) || FLAG(t)) {
+-      int i;
+-
+-      for (i = 0; out[i]; ++i) fprintf(stderr, "%s ", out[i]);
+-      if (FLAG(p)) {
+-        fprintf(stderr, "?");
+-        if (!TT.tty) TT.tty = xfopen("/dev/tty", "re");
+-        if (!fyesno(TT.tty, 0)) continue;
+-      } else fprintf(stderr, "\n");
+-    }
+-
+-    TT.np++;
+-    for (slot = 0; slot < TT.P && TT.pids[slot]; ++slot);
+-
+-    if (!(pid = XVFORK())) {
+-      if (!TT.a) close(0);
+-      if (TT.process_slot_var)
+-        xsetenv(xmprintf("%s=%d", TT.process_slot_var, slot), 0);
+-      xopen_stdio(FLAG(o) ? "/dev/tty" : "/dev/null", O_RDONLY|O_CLOEXEC);
+-      xexec(out);
+-    }
+-    if (TT.pids) TT.pids[slot] = pid;
++    pid = run_command(out);
+   }
+   while (TT.np) waitchild(0);
+   if (TT.tty) fclose(TT.tty);

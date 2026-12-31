@@ -157,6 +157,9 @@ TOYBOX_VER="0.8.14"
 TOYBOX_DIR="/tmp/toybox-$TOYBOX_VER"
 if [ ! -d "$TOYBOX_DIR" ]; then
   curl -L "https://landley.net/toybox/downloads/toybox-$TOYBOX_VER.tar.gz" | tar xz -C /tmp
+  # toybox.patch: Perl's regular expressions for grep -P, options that scripts
+  # written for GNU's tools use, and column, join and tree.
+  patch -s -p1 -d "$TOYBOX_DIR" < "$BLINK_DIR/toybox.patch"
 fi
 cd "$TOYBOX_DIR"
 # toybox rewrites .config from its defaults when generated/Config.in is newer,
@@ -180,7 +183,7 @@ CROSS_COMPILE=x86_64-linux-musl- SED=gsed LDFLAGS="-static" \
   CFLAGS="-idirafter /usr/include -idirafter /usr/include/x86_64-linux-gnu" \
   LDOPTIMIZE="-Wl,--gc-sections -Wl,--as-needed" \
   make -j"$(sysctl -n hw.logicalcpu 2>/dev/null || nproc)"
-for a in TR DIFF GZIP AWK TAIL; do
+for a in TR DIFF GZIP AWK TAIL BC COLUMN EXPR HEXDUMP JOIN TREE; do
   grep -q "^#define CFG_$a 1" generated/config.h || { echo "toybox was built without $a" >&2; exit 1; }
 done
 chmod 755 toybox

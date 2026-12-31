@@ -42,7 +42,7 @@ src/vm-worker.js     the Web Worker: hosts blink, runs commands, HTTP bridge, FS
 src/vm-host.js       main thread: window.vm API, endpoint registry, IDB snapshot
 src/vm-host.d.ts     typed startVM/preloadVM surface for TS integrators
 src/vm-terminal.js   drop-in xterm.js front end for window.vm (attachTerminal)
-blink/               build.sh, config.h, stubs.c, patches/, toybox.config
+blink/               build.sh, config.h, stubs.c, patches/, toybox.config, toybox.patch
 blink/mvl_sched.*    cooperative fiber scheduler (see SCHEDULER-DESIGN.md)
 blink/mvl_dispatch.* who runs next, and waiting until something happens
 blink/mvl_proc.*     pipes, exit statuses, signals and alarms between programs
@@ -248,6 +248,7 @@ bun test/stress.spec.mjs               # sustained-load soak (ITERS=N)
 bun test/processes.spec.mjs            # waiting, signals, stopping a command
 bun test/native.spec.mjs               # the WebAssembly copies do what the x86 programs do
 bun test/two-shells.spec.mjs           # which shell gets a command
+bun test/tools.spec.mjs                # grep -P, date, column, join and so on answer as GNU's do
 bun test/fiber-selftest.spec.mjs       # scheduler Phase 1: Emscripten Fibers
 bun test/phase2-selftest.spec.mjs      # Phase 2: two Machines, one System
 bun test/phase3-pthread-selftest.spec.mjs  # Phase 3: guest CLONE_THREAD
