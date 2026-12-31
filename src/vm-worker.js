@@ -207,6 +207,10 @@ self.Module = {
     Object.keys(VM_ROUTES).forEach(function (ip) { hosts += ip + " " + VM_ROUTES[ip] + "\n"; });
     FS.writeFile("/etc/hosts", hosts);
     FS.writeFile("/etc/resolv.conf", "nameserver 127.0.0.1\n");
+    // Who we are, for id and whoami, and what is mounted, for df.
+    FS.writeFile("/etc/passwd", "root:x:0:0:root:" + HOME + ":/bin/sh\n");
+    FS.writeFile("/etc/group", "root:x:0:\n");
+    FS.writeFile("/proc/mounts", "rootfs / rootfs rw 0 0\n");
 
     // Stage EAGER bundles (block ready). Lazy bundles wait for a trigger token
     // or an explicit vm.loadBundle(). No manifest → minimal fallback.

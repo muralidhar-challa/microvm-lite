@@ -14,7 +14,7 @@ OUT="$2"
 NAMES="cat head tail sort uniq cut tr wc grep egrep fgrep sed seq paste nl tac rev
   comm cmp diff expand fold fmt od xxd base64 base32 md5sum sha1sum sha224sum
   sha256sum sha384sum sha512sum cksum crc32 strings iconv uudecode uuencode
-  factor gzip gunzip zcat shuf tsort column join expr bc hexdump"
+  factor gzip gunzip zcat shuf tsort column join expr bc hexdump numfmt zip unzip"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

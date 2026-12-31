@@ -1,3 +1,361 @@
+diff --git a/lib/deflate.c b/lib/deflate.c
+index c180075..268d028 100644
+--- a/lib/deflate.c
++++ b/lib/deflate.c
+@@ -21,9 +21,6 @@ struct deflate {
+   unsigned crctable[256], crc;
+ 
+ 
+-  // Tables only used for deflation
+-  unsigned short *hashhead, *hashchain;
+-
+   // Compressed data buffer (extra space malloced at end)
+   unsigned pos, len;
+   int infd, outfd, outbuflen;
+@@ -327,57 +324,313 @@ static void inflate(struct deflate *dd, struct bitbuf *bb)
+   if (dd->pos & 32767) inflate_out(dd, dd->pos&32767);
+ }
+ 
++// Compression: LZ77 with chains of places that have the same three bytes, then
++// Huffman codes for each block. Input comes in pieces, with the 32k before.
++#define PIECE 65535    // the most a stored block can have
++#define WINDOW 32768
++#define TRIES 128      // how many places to look at for a longer match
++
++struct squeeze {
++  unsigned head[32768], older[WINDOW], tokens[PIECE+1], n;
++  unsigned litfreq[288], distfreq[32];
++  char litlen[288], distlen[32];
++  unsigned short litcode[288], distcode[32];
++  char lencode[259];
++  char data[WINDOW+PIECE];
++};
++
++static int by_freq(void *a, void *b)
++{
++  unsigned *x = a, *y = b;
++
++  return x[0]==y[0] ? (x[1]>y[1])-(x[1]<y[1]) : x[0]<y[0] ? -1 : 1;
++}
++
++// Lengths of Huffman codes, none longer than max.
++static void code_lengths(unsigned *freq, int count, int max, char *lens)
++{
++  unsigned (*leaf)[2] = xmalloc(count*sizeof(*leaf)), *weight, kraft = 0;
++  int *up, *depth, n = 0, i, leaves = 0, nodes, next;
++
++  memset(lens, 0, count);
++  for (i = 0; i<count; i++) if (freq[i]) {
++    leaf[n][0] = freq[i];
++    leaf[n++][1] = i;
++  }
++  if (n<2) {
++    // One code still takes a bit.
++    if (n) lens[leaf[0][1]] = 1;
++    return free(leaf);
++  }
++  qsort(leaf, n, sizeof(*leaf), (void *)by_freq);
++  weight = xzalloc(2*n*sizeof(int));
++  up = xzalloc(2*n*sizeof(int));
++  depth = xzalloc(2*n*sizeof(int));
++
++  // Join the two lightest until one is left. New ones come in order of weight.
++  for (i = 0; i<n; i++) weight[i] = leaf[i][0];
++  for (next = nodes = n; nodes<2*n-1; nodes++) for (i = 0; i<2; i++) {
++    int pick = leaves<n && (next>=nodes || weight[leaves]<=weight[next]) ? leaves++ : next++;
++
++    weight[nodes] += weight[pick];
++    up[pick] = nodes;
++  }
++  for (i = 2*n-3; i>=0; i--) depth[i] = depth[up[i]]+1;
++
++  // Cut what's too long, and make others longer until it fits again.
++  for (i = 0; i<n; i++) {
++    if (depth[i]>max) depth[i] = max;
++    kraft += 1<<(max-depth[i]);
++  }
++  while (kraft>1u<<max) {
++    for (i = 0; i<n && depth[i]==max; i++);
++    // The rarest one with the longest code that can still grow
++    for (next = i; next<n; next++) if (depth[next]<max && depth[next]>depth[i]) i = next;
++    kraft -= 1<<(max-depth[i]-1);
++    depth[i]++;
++  }
++  for (i = 0; i<n; i++) lens[leaf[i][1]] = depth[i];
++  free(leaf);
++  free(weight);
++  free(up);
++  free(depth);
++}
++
++// The codes that belong to the lengths, first bit lowest.
++static void make_codes(char *lens, int count, unsigned short *codes)
++{
++  unsigned code = 0, bits, i, j, k;
++
++  for (bits = 1; bits<16; bits++) {
++    for (i = 0; i<count; i++) if (lens[i]==bits) {
++      for (j = k = 0; j<bits; j++) if (code&(1<<j)) k |= 1<<(bits-1-j);
++      codes[i] = k;
++      code++;
++    }
++    code <<= 1;
++  }
++}
++
++static int dist_code(struct deflate *dd, unsigned dist)
++{
++  int low = 0, high = 29, mid;
++
++  while (low<high) {
++    mid = (low+high+1)/2;
++    if (dd->distbase[mid]<=dist) low = mid;
++    else high = mid-1;
++  }
++
++  return low;
++}
++
++// Write the tokens as one block, whichever way is shortest.
++static void put_block(struct deflate *dd, struct bitbuf *bb, struct squeeze *sq,
++  char *data, unsigned len, int final)
++{
++  char *order = "\20\21\22\0\10\7\11\6\12\5\13\4\14\3\15\2\16\1\17", lens[320],
++    fixlit[288], cl[19];
++  unsigned clfreq[19] = {0}, runs[320], nruns = 0, i, j, nlit = 286, ndist = 30, ncl = 19;
++  unsigned short clcode[19];
++  unsigned long long dynamic, fixed = 3;
++
++  sq->litfreq[256] = 1;
++  code_lengths(sq->litfreq, 286, 15, sq->litlen);
++  code_lengths(sq->distfreq, 30, 15, sq->distlen);
++  while (nlit>257 && !sq->litlen[nlit-1]) nlit--;
++  while (ndist>1 && !sq->distlen[ndist-1]) ndist--;
++
++  // The lengths themselves, with repeats taken together: length | extra<<8
++  memcpy(lens, sq->litlen, nlit);
++  memcpy(lens+nlit, sq->distlen, ndist);
++  for (i = 0; i<nlit+ndist; i += j) {
++    for (j = 1; i+j<nlit+ndist && lens[i+j]==lens[i]; j++);
++    if (!lens[i] && j>2) {
++      if (j>138) j = 138;
++      runs[nruns++] = j<11 ? 17|(j-3)<<8 : 18|(j-11)<<8;
++    } else if (i && lens[i]==lens[i-1] && j>2) {
++      if (j>6) j = 6;
++      runs[nruns++] = 16|(j-3)<<8;
++    } else {
++      j = 1;
++      runs[nruns++] = lens[i];
++    }
++    clfreq[runs[nruns-1]&255]++;
++  }
++  code_lengths(clfreq, 19, 7, cl);
++  while (ncl>4 && !cl[order[ncl-1]]) ncl--;
++
++  // How long would it be?
++  for (i = 0; i<288; i++) fixlit[i] = 8+(i>143)-((i>255)<<1)+(i>279);
++  dynamic = 3+14+3*ncl+2*clfreq[16]+3*clfreq[17]+7*clfreq[18];
++  for (i = 0; i<19; i++) dynamic += clfreq[i]*cl[i];
++  for (i = 0; i<286; i++) {
++    j = i>256 ? dd->lenbits[i-257] : 0;
++    dynamic += (unsigned long long)sq->litfreq[i]*(sq->litlen[i]+j);
++    fixed += (unsigned long long)sq->litfreq[i]*(fixlit[i]+j);
++  }
++  for (i = 0; i<30; i++) {
++    dynamic += (unsigned long long)sq->distfreq[i]*(sq->distlen[i]+dd->distbits[i]);
++    fixed += (unsigned long long)sq->distfreq[i]*(5+dd->distbits[i]);
++  }
++
++  bitbuf_put(bb, final, 1);
++  if (8*(len+4ULL)+10<minof(fixed, dynamic)) {
++    bitbuf_put(bb, 0, 2);
++    bitbuf_put(bb, 0, (8-bb->bitpos)&7);
++    bitbuf_put(bb, len, 16);
++    bitbuf_put(bb, 0xffff&~len, 16);
++    for (i = 0; i<len; i++) bitbuf_put(bb, data[i], 8);
++    return;
++  }
++  if (fixed<=dynamic) {
++    bitbuf_put(bb, 1, 2);
++    memcpy(sq->litlen, fixlit, 288);
++    memset(sq->distlen, 5, 32);
++  } else {
++    make_codes(cl, 19, clcode);
++    bitbuf_put(bb, 2, 2);
++    bitbuf_put(bb, nlit-257, 5);
++    bitbuf_put(bb, ndist-1, 5);
++    bitbuf_put(bb, ncl-4, 4);
++    for (i = 0; i<ncl; i++) bitbuf_put(bb, cl[order[i]], 3);
++    for (i = 0; i<nruns; i++) {
++      j = runs[i]&255;
++      bitbuf_put(bb, clcode[j], cl[j]);
++      if (j>15) bitbuf_put(bb, runs[i]>>8, j==16 ? 2 : j==17 ? 3 : 7);
++    }
++  }
++  make_codes(sq->litlen, 288, sq->litcode);
++  make_codes(sq->distlen, 32, sq->distcode);
++
++  for (i = 0; i<sq->n; i++) {
++    unsigned dist = sq->tokens[i]>>9, sym = sq->tokens[i]&511;
++
++    if (!dist) bitbuf_put(bb, sq->litcode[sym], sq->litlen[sym]);
++    else {
++      j = sq->lencode[sym];
++      bitbuf_put(bb, sq->litcode[257+j], sq->litlen[257+j]);
++      bitbuf_put(bb, sym-dd->lenbase[j], dd->lenbits[j]);
++      j = dist_code(dd, dist);
++      bitbuf_put(bb, sq->distcode[j], sq->distlen[j]);
++      bitbuf_put(bb, dist-dd->distbase[j], dd->distbits[j]);
++    }
++  }
++  bitbuf_put(bb, sq->litcode[256], sq->litlen[256]);
++}
++
++static unsigned hash3(char *s)
++{
++  return ((s[0]|s[1]<<8|s[2]<<16)*0x9e3779b1u)>>17;
++}
++
+ // Deflate from dd->infd to bitbuf
+-// For deflate, dd->len = input read, dd->pos = input consumed
+ static void deflate(struct deflate *dd, struct bitbuf *bb)
+ {
+-  char *data = dd->data;
++  struct squeeze *sq = xzalloc(sizeof(*sq));
++  unsigned had = 0, base = 1, i, j, end;  // base: position of data[0], from 1
+   int len, final = 0;
+ 
+   dd->crc = ~0;
++  for (i = j = 0; i<259; i++) {
++    while (j<28 && dd->lenbase[j+1]<=i) j++;
++    sq->lencode[i] = j;
++  }
+ 
+   while (!final) {
+-    // Read next half-window of data if we haven't hit EOF yet.
+-    len = readall(dd->infd, data+(dd->len&32768), 32768);
+-    if (len < 0) perror_exit("read"); // TODO: add filename
+-    if (len != 32768) final++;
+-    if (dd->crcfunc) dd->crcfunc(dd, data+(dd->len&32768), len);
+-    // dd->len += len;  crcfunc advances len TODO
+-
+-    // store block as literal
+-// TODO: actually compress!
+-    bitbuf_put(bb, final, 1);
+-    bitbuf_put(bb, 0, 1);
+-
+-    bitbuf_put(bb, 0, (8-bb->bitpos)&7);
+-    bitbuf_put(bb, len, 16);
+-    bitbuf_put(bb, 0xffff & ~len, 16);
+-
+-    // repeat until spanked
+-    while (dd->pos != dd->len) {
+-      unsigned pos = dd->pos&65535;
++    char *data = sq->data;
++    unsigned prevlen = 0, prevdist = 0;
++
++    if (0>(len = readall(dd->infd, data+had, PIECE))) perror_exit("read"); // TODO: add filename
++    if (len!=PIECE) final++;
++    if (dd->crcfunc) dd->crcfunc(dd, data+had, len);
++
++    sq->n = 0;
++    memset(sq->litfreq, 0, sizeof(sq->litfreq));
++    memset(sq->distfreq, 0, sizeof(sq->distfreq));
++    end = had+len;
++
++    for (i = had; i<end || prevlen; i++) {
++      unsigned best = 0, dist = 0, max = minof(end-i, 258), tries = TRIES, at, h;
++
++      if (i<end && max>2) {
++        h = hash3(data+i);
++        // A good match isn't likely to be beaten by the next one.
++        if (prevlen<32) for (at = sq->head[h]; at>=base && base+i-at<=WINDOW && tries--;) {
++          char *a = data+(at-base), *b = data+i;
++
++          if (a[best]==b[best]) {
++            for (j = 0; j<max && a[j]==b[j]; j++);
++            if (j>best) {
++              best = j;
++              dist = base+i-at;
++              if (j==max) break;
++            }
++          }
++          // An older one's place may have been taken by a newer one.
++          if (sq->older[at&(WINDOW-1)]>=at) break;
++          at = sq->older[at&(WINDOW-1)];
++        }
++        sq->older[(base+i)&(WINDOW-1)] = sq->head[h];
++        sq->head[h] = base+i;
++        if (best<3 || (best==3 && dist>4096)) best = 0;
++      }
+ 
+-      bitbuf_put(bb, data[pos], 8);
++      // The one that starts a byte earlier is used unless this one is longer.
++      if (prevlen && prevlen>=best) {
++        sq->tokens[sq->n++] = prevlen|prevdist<<9;
++        sq->litfreq[257+sq->lencode[prevlen]]++;
++        sq->distfreq[dist_code(dd, prevdist)]++;
++        // Remember the places inside it, too. This one is already.
++        for (at = i+1, i += prevlen-2; at<=i; at++) if (at+2<end) {
++          h = hash3(data+at);
++          sq->older[(base+at)&(WINDOW-1)] = sq->head[h];
++          sq->head[h] = base+at;
++        }
++        prevlen = 0;
++        continue;
++      }
++      if (prevlen) {
++        sq->tokens[sq->n++] = data[i-1];
++        sq->litfreq[data[i-1]]++;
++      }
++      if (best) {
++        prevlen = best;
++        prevdist = dist;
++      } else {
++        prevlen = 0;
++        sq->tokens[sq->n++] = data[i];
++        sq->litfreq[data[i]]++;
++      }
++    }
++    put_block(dd, bb, sq, data+had, len, final);
+ 
+-      // need to refill buffer?
+-      if (!(32767 & ++dd->pos) && !final) break;
++    // Keep the last 32k for matches.
++    if (end>WINDOW) {
++      memmove(data, data+end-WINDOW, WINDOW);
++      base += end-WINDOW;
++      end = WINDOW;
++    }
++    had = end;
++    // Positions start again before they get too big for 32 bits.
++    if (base>1u<<30) {
++      memset(sq->head, 0, sizeof(sq->head));
++      memset(sq->older, 0, sizeof(sq->older));
++      base = 1;
+     }
+   }
+   bitbuf_flush(bb);
++  free(sq);
+ }
+ 
+ // Allocate memory for deflate/inflate.
+ static struct deflate *init_deflate(int compress)
+ {
+   int i, n = 1;
+-  struct deflate *dd = xmalloc(sizeof(struct deflate)+32768*(compress ? 4 : 1));
++  struct deflate *dd = xmalloc(sizeof(struct deflate)+(compress ? 0 : 32768));
+ 
+   memset(dd, 0, sizeof(struct deflate));
+-  // decompress needs 32k history, compress adds 64k hashhead and 32k hashchain
+-  if (compress) {
+-    dd->hashhead = (unsigned short *)(dd->data+65536);
+-    dd->hashchain = (unsigned short *)(dd->data+65536+32768);
+-  }
++  // decompress needs 32k history, deflate() brings its own memory
+ 
+   // Calculate lenbits, lenbase, distbits, distbase
+   *dd->lenbase = 3;
 diff --git a/lib/perlre.c b/lib/perlre.c
 new file mode 100644
 index 0000000..aec72db
@@ -906,6 +1264,437 @@ index 0000000..0d7ac0e
 +// Finds the first match in line[0..len) that starts at `at` or later. Returns 1
 +// and where it is, 0 if there's none, and -1 if it takes too long to tell.
 +int perlre_find(struct perlre *re, char *line, long len, long at, regmatch_t *m);
+diff --git a/lib/versions.c b/lib/versions.c
+new file mode 100644
+index 0000000..6a18b9b
+--- /dev/null
++++ b/lib/versions.c
+@@ -0,0 +1,81 @@
++/* versions.c - the order of version numbers, as GNU's sort -V and ls -v have it */
++
++#include "toys.h"
++#include "versions.h"
++
++static int version_char(char *s, char *end)
++{
++  if (s==end || isdigit(*s)) return 0;
++  if (isalpha(*s)) return *s;
++
++  return *s=='~' ? -1 : *s+256;
++}
++
++// Digits are numbers, and letters come before everything else.
++static int compare_parts(char *x, char *xend, char *y, char *yend)
++{
++  while (x<xend || y<yend) {
++    int first = 0;
++
++    while ((x<xend && !isdigit(*x)) || (y<yend && !isdigit(*y))) {
++      int xx = version_char(x, xend), yy = version_char(y, yend);
++
++      if (xx!=yy) return xx-yy;
++      x++;
++      y++;
++    }
++    while (x<xend && *x=='0') x++;
++    while (y<yend && *y=='0') y++;
++    while (x<xend && y<yend && isdigit(*x) && isdigit(*y)) {
++      if (!first) first = *x-*y;
++      x++;
++      y++;
++    }
++    if (x<xend && isdigit(*x)) return 1;
++    if (y<yend && isdigit(*y)) return -1;
++    if (first) return first;
++  }
++
++  return 0;
++}
++
++// Where endings like .tar.gz start.
++static char *version_end(char *s)
++{
++  char *end = 0;
++  int read_alpha = 0;
++
++  for (; *s; s++) {
++    if (read_alpha) {
++      read_alpha = 0;
++      if (!isalpha(*s) && *s!='~') end = 0;
++    } else if (*s=='.') {
++      read_alpha = 1;
++      if (!end) end = s;
++    } else if (!isalnum(*s) && *s!='~') end = 0;
++  }
++
++  return end ? : s;
++}
++
++int compare_versions(char *x, char *y)
++{
++  char *xend, *yend;
++  int order = strcmp(x, y);
++
++  if (!order) return 0;
++  if (!*x || !*y) return *x ? 1 : -1;
++  if (*x=='.' || *y=='.') {
++    if (*x!=*y) return *x=='.' ? -1 : 1;
++    x++;
++    y++;
++  }
++  xend = version_end(x);
++  yend = version_end(y);
++  if (xend-x==yend-y && !strncmp(x, y, xend-x)) {
++    xend = strchr(xend, 0);
++    yend = strchr(yend, 0);
++  }
++
++  return compare_parts(x, xend, y, yend) ? : order;
++}
+diff --git a/lib/versions.h b/lib/versions.h
+new file mode 100644
+index 0000000..138e61d
+--- /dev/null
++++ b/lib/versions.h
+@@ -0,0 +1,2 @@
++// <0, 0 or >0, as strcmp()
++int compare_versions(char *x, char *y);
+diff --git a/toys/lsb/gzip.c b/toys/lsb/gzip.c
+index 813da4f..b8e22ed 100644
+--- a/toys/lsb/gzip.c
++++ b/toys/lsb/gzip.c
+@@ -8,15 +8,15 @@
+  * TODO: qv --rsyncable
+ 
+ // gzip.net version allows all options for all commands.
+-USE_GZIP(NEWTOY(gzip,    "n(no-name)cdfkt123456789[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
+-USE_GUNZIP(NEWTOY(gunzip, "cdfkt123456789[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
+-USE_ZCAT(NEWTOY(zcat,     "cdfkt123456789[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_GZIP(NEWTOY(gzip,    "S(suffix):N(name)r(recursive)q(quiet)v(verbose)l(list)n(no-name)c(stdout)d(decompress)f(force)k(keep)t(test)1(fast)23456789(best)[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_GUNZIP(NEWTOY(gunzip, "S(suffix):N(name)r(recursive)q(quiet)v(verbose)l(list)n(no-name)c(stdout)d(decompress)f(force)k(keep)t(test)1(fast)23456789(best)[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_ZCAT(NEWTOY(zcat,     "S(suffix):N(name)r(recursive)q(quiet)v(verbose)l(list)n(no-name)c(stdout)d(decompress)f(force)k(keep)t(test)1(fast)23456789(best)[-123456789]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config GZIP
+   bool "gzip"
+   default n
+   help
+-    usage: gzip [-19cdfkt] [FILE...]
++    usage: gzip [-19cdfklqrtv] [FILE...]
+ 
+     Compress files. With no files, compresses stdin to stdout.
+     On success, the input files are removed and replaced by new
+@@ -26,7 +26,11 @@ config GZIP
+     -d	Decompress (act as gunzip)
+     -f	Force: allow overwrite of output file
+     -k	Keep input files (default is to remove)
++    -l	List sizes
++    -q	No warnings
++    -r	Files in folders, too
+     -t	Test integrity
++    -v	Say what's done
+     -#	Compression level 1-9 (1:fastest, 6:default, 9:best)
+ 
+ config GUNZIP
+@@ -60,7 +64,9 @@ config ZCAT
+ #include "toys.h"
+ 
+ GLOBALS(
+-  int level;
++  char *S;
++
++  int level, listed;
+ )
+ 
+ // Use assembly optimized zlib code?
+@@ -114,12 +120,53 @@ static int do_deflate(int in_fd, int out_fd, int dd, int level)
+ 
+ #endif
+ 
++static void do_list(int fd, char *in)
++{
++  long long size = fdlength(fd), full;
++  char buf[4], *s;
++
++  if (size<18 || lseek(fd, 0, SEEK_SET) || readall(fd, buf, 4)!=4 || peek_le(buf, 2)!=0x8b1f)
++    return error_msg("%s: not in gzip format", in);
++  xlseek(fd, size-4, SEEK_SET);
++  xreadall(fd, buf, 4);
++  full = peek_le(buf, 4);
++  if (!TT.listed++ && !FLAG(q)) printf("         compressed        uncompressed  ratio uncompressed_name\n");
++  in = xstrdup(in);
++  if ((s = strend(in, ".gz"))) *s = 0;
++  printf("%19lld %19lld %5.1f%% %s\n", size, full, full ? 100.0*(full-size+18)/full : 0.0, in);
++  free(in);
++}
++
+ static void do_gzip(int ifd, char *in)
+ {
+   struct stat sb;
+   char *out = 0;
+   int ofd = FLAG(t) ? xopen("/dev/null", O_WRONLY) :  0;
+ 
++  if (FLAG(l)) return do_list(ifd, in);
++  if (FLAG(r) && ifd && !fstat(ifd, &sb) && S_ISDIR(sb.st_mode)) {
++    DIR *dir = opendir(in);
++    struct dirent *de;
++
++    while (dir && (de = readdir(dir))) {
++      char *path;
++      int fd, l = strlen(de->d_name);
++
++      if (isdotdot(de->d_name)) continue;
++      path = xmprintf("%s/%s", in, de->d_name);
++      if (!stat(path, &sb) && (S_ISDIR(sb.st_mode) || FLAG(d)==(l>3 && !strcmp(de->d_name+l-3, ".gz")))) {
++        if (-1==(fd = open(path, O_RDONLY))) perror_msg_raw(path);
++        else {
++          do_gzip(fd, path);
++          close(fd);
++        }
++      }
++      free(path);
++    }
++    if (dir) closedir(dir);
++    return;
++  }
++
+   // Are we writing to stdout?
+   if (!ifd || FLAG(c)) ofd = 1;
+   if (isatty(ifd)) {
+@@ -142,6 +189,14 @@ static void do_gzip(int ifd, char *in)
+   }
+ 
+   if (do_deflate(ifd, ofd, FLAG(d), TT.level)) in = out;
++  else if (FLAG(v) && FLAG(t)) fprintf(stderr, "%s:\t OK\n", in);
++  else if (FLAG(v) && out) {
++    double size = fdlength(ifd), new = fdlength(ofd);
++
++    if (FLAG(d)) new = fdlength(ifd), size = fdlength(ofd);
++    fprintf(stderr, "%s:\t%5.1f%% -- %s %s\n", in, size ? 100*(size-new)/size : 0.0,
++      FLAG(k) ? "created" : "replaced with", out);
++  }
+ 
+   if (out) {
+     struct timespec times[] = {sb.st_atim, sb.st_mtim};
+diff --git a/toys/lsb/md5sum.c b/toys/lsb/md5sum.c
+index 5dc891b..3177fc3 100644
+--- a/toys/lsb/md5sum.c
++++ b/toys/lsb/md5sum.c
+@@ -16,7 +16,7 @@
+  *
+  * coreutils supports --status but not -s, busybox supports -s but not --status
+ 
+-USE_MD5SUM(NEWTOY(md5sum, "bc(check)s(status)[!bc]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_MD5SUM(NEWTOY(md5sum, "(tag)(quiet)(ignore-missing)(strict)t(text)w(warn)z(zero)b(binary)c(check)s(status)[!bc]", TOYFLAG_USR|TOYFLAG_BIN))
+ USE_SHA1SUM(OLDTOY(sha1sum, md5sum, TOYFLAG_USR|TOYFLAG_BIN))
+ USE_SHA224SUM(OLDTOY(sha224sum, md5sum, TOYFLAG_USR|TOYFLAG_BIN))
+ USE_SHA256SUM(OLDTOY(sha256sum, md5sum, TOYFLAG_USR|TOYFLAG_BIN))
+@@ -73,7 +73,7 @@ config SHA512SUM
+ #include "toys.h"
+ 
+ GLOBALS(
+-  int sawline;
++  int sawline, bad;
+ )
+ 
+ // Callback for loopfiles()
+@@ -82,7 +82,16 @@ static void do_hash(int fd, char *name)
+ {
+   hash_by_name(fd, toys.which->name, toybuf);
+ 
+-  if (name) printf("%s  %s\n"+4*FLAG(b), toybuf, name);
++  if (!name) return;
++  if (FLAG(tag)) {
++    char *s, type[16];
++
++    strcpy(type, toys.which->name);
++    if ((s = strend(type, "sum"))) *s = 0;
++    for (s = type; *s; s++) *s = toupper(*s);
++    printf("%s (%s) = %s%c", type, name, toybuf, '\n'*!FLAG(z));
++  } else if (FLAG(b)) printf("%s *%s%c", toybuf, name, '\n'*!FLAG(z));
++  else printf("%s  %s%c", toybuf, name, '\n'*!FLAG(z));
+ }
+ 
+ static void do_c_line(char *line)
+@@ -90,23 +99,38 @@ static void do_c_line(char *line)
+   int space = 0, fail = 0, fd;
+   char *name;
+ 
++  // MD5 (name) = hash
++  if ((name = strstr(line, " (")) && name-line<8) {
++    char *end = strrchr(line, ')');
++
++    if (end && !strncmp(end, ") = ", 4)) {
++      *end = 0;
++      name = xmprintf("%s  %s", end+4, name+2);
++      do_c_line(name);
++      free(name);
++      return;
++    }
++  }
++
+   for (name = line; *name; name++) {
+     if (isspace(*name)) {
+       space++;
+       *name = 0;
+     } else if (space) break;
+   }
++  if (*name=='*' && space==1) name++;
+   if (!space || !*line || !*name) return error_msg("bad line %s", line);
+ 
+   fd = !strcmp(name, "-") ? 0 : open(name, O_RDONLY);
+ 
+   TT.sawline = 1;
+   if (fd==-1) {
++    if (FLAG(ignore_missing) && errno==ENOENT) return;
+     perror_msg_raw(name);
+     *toybuf = 0;
+   } else do_hash(fd, 0);
+-  if (strcasecmp(line, toybuf)) toys.exitval = fail = 1;
+-  if (!FLAG(s)) printf("%s: %s\n", name, fail ? "FAILED" : "OK");
++  if (strcasecmp(line, toybuf)) toys.exitval = fail = 1, TT.bad++;
++  if (!FLAG(s) && (fail || !FLAG(quiet))) printf("%s: %s\n", name, fail ? "FAILED" : "OK");
+   if (fd>0) close(fd);
+ }
+ 
+@@ -127,6 +151,12 @@ static void do_c_file(char *name)
+   }
+   if (fp!=stdin) fclose(fp);
+ 
++  if (TT.bad && !FLAG(s)) {
++    fflush(stdout);
++    fprintf(stderr, "%s: WARNING: %d computed checksum%s did NOT match\n", toys.which->name,
++      TT.bad, TT.bad>1 ? "s" : "");
++  }
++  TT.bad = 0;
+   if (!TT.sawline) error_msg("%s: no lines", name);
+ }
+ 
+@@ -134,7 +164,8 @@ void md5sum_main(void)
+ {
+   int i;
+ 
+-  if (FLAG(c)) for (i = 0; toys.optargs[i]; i++) do_c_file(toys.optargs[i]);
++  if (FLAG(c) && !toys.optc) do_c_file("-");
++  else if (FLAG(c)) for (i = 0; toys.optargs[i]; i++) do_c_file(toys.optargs[i]);
+   else {
+     if (FLAG(s)) error_exit("-s only with -c");
+     loopfiles(toys.optargs, do_hash);
+diff --git a/toys/lsb/mktemp.c b/toys/lsb/mktemp.c
+index a84c1a0..9cee4a6 100644
+--- a/toys/lsb/mktemp.c
++++ b/toys/lsb/mktemp.c
+@@ -4,7 +4,7 @@
+  *
+  * http://refspecs.linuxfoundation.org/LSB_4.1.0/LSB-Core-generic/LSB-Core-generic/mktemp.html
+ 
+-USE_MKTEMP(NEWTOY(mktemp, ">1(tmpdir);:uqd(directory)p:t", TOYFLAG_BIN))
++USE_MKTEMP(NEWTOY(mktemp, ">1(suffix):(tmpdir);:u(dry-run)q(quiet)d(directory)p:t", TOYFLAG_BIN))
+ 
+ config MKTEMP
+   bool "mktemp"
+@@ -28,13 +28,13 @@ config MKTEMP
+ #include "toys.h"
+ 
+ GLOBALS(
+-  char *p, *tmpdir;
++  char *p, *tmpdir, *suffix;
+ )
+ 
+ void mktemp_main(void)
+ {
+   char *template = *toys.optargs, *dir, *te = getenv("TMPDIR");
+-  int len;
++  int len, i, count, tries;
+ 
+   // --tmpdir's argument is optional's but -p is mandatory, so can't combine
+   if (!TT.p && FLAG(tmpdir)) {
+@@ -53,31 +53,45 @@ void mktemp_main(void)
+ 
+   // TODO: coreutils cleans paths, so -p /t/// would result in /t/xxx...
+   template = dir ? xmprintf("%s/%s", dir, template) : xstrdup(template);
+-  len = strlen(template);
+-  if (len<3 || strcmp(template+len-3, "XXX")) perror_exit("need XXX");
++  if (TT.suffix) {
++    if (template[strlen(template)-1]!='X') error_exit("with --suffix, the template has to end in X");
++    template = xmprintf("%s%s", template, TT.suffix);
++  }
++  // What's behind the last X is a suffix.
++  for (len = strlen(template); len && template[len-1]!='X'; len--);
++  for (count = 0; count<len && template[len-1-count]=='X'; count++);
++  if (count<3) error_exit("need XXX");
+ 
+-  // In theory you just xputs(mktemp(template)) for -u, in practice there's
+-  // link-time deprecation warnings if you do that. So we fake up our own:
+-  if (FLAG(u)) {
++  // The C library's functions want six of them, at the end, so do it here.
++  for (tries = 0;; tries++) {
+     long long rr;
+     char *s = template+len;
+ 
+     // Replace X with 64 chars from posix portable character set (all but "_").
+     xgetrandom(&rr, sizeof(rr));
+-    while (--s>template) {
+-      if (*s != 'X') break;
+-      *s = '-'+(rr&63);
++    for (i = 0; i<count; i++) {
++      *--s = '-'+(rr&63);
+       if (*s>'.') ++*s;
+       if (*s>'9') (*s) += 7;
+       if (*s>'Z') (*s) += 6;
+-      rr>>=6;
++      if (i%10==9) xgetrandom(&rr, sizeof(rr));
++      else rr>>=6;
++    }
++    // -- at the start would look like an option
++    if (*s=='-') *s = 'a';
++    if (FLAG(u)) {
++      if (access(template, F_OK) || tries>99) break;
++    } else {
++      if (FLAG(d)) i = mkdir(template, 0700);
++      else if (-1!=(i = open(template, O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600))) close(i);
++      if (i!=-1) break;
++      if (errno==EEXIST && tries<100) continue;
++      if (FLAG(q)) {
++        toys.exitval = 1;
++        return;
++      }
++      perror_exit("Failed to create %s %s", FLAG(d) ? "directory" : "file", template);
+     }
+-  } else if (FLAG(d) ? !mkdtemp(template) : mkstemp(template) == -1) {
+-    if (FLAG(q)) {
+-      toys.exitval = 1;
+-      return;
+-    } else perror_exit("Failed to create %s %s",
+-        FLAG(d) ? "directory" : "file", template);
+   }
+ 
+   xputs(template);
+diff --git a/toys/lsb/seq.c b/toys/lsb/seq.c
+index e73d70f..e944f93 100644
+--- a/toys/lsb/seq.c
++++ b/toys/lsb/seq.c
+@@ -4,7 +4,7 @@
+  *
+  * http://refspecs.linuxfoundation.org/LSB_4.1.0/LSB-Core-generic/LSB-Core-generic/seq.html
+ 
+-USE_SEQ(NEWTOY(seq, "<1>3?f:s:w[!fw]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_SEQ(NEWTOY(seq, "<1>3?f(format):s(separator):w(equal-width)[!fw]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config SEQ
+   bool "seq"
+diff --git a/toys/other/base64.c b/toys/other/base64.c
+index e6c936b..ce729d4 100644
+--- a/toys/other/base64.c
++++ b/toys/other/base64.c
+@@ -5,7 +5,7 @@
+  * See https://tools.ietf.org/html/rfc4648
+ 
+ // These optflags have to match. TODO: cleanup and collapse together?
+-USE_BASE64(NEWTOY(base64, "diw#<0=76[!dw]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
++USE_BASE64(NEWTOY(base64, "d(decode)i(ignore-garbage)w(wrap)#<0=76[!dw]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
+ USE_BASE32(NEWTOY(base32, "diw#<0=76[!dw]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
+ 
+ config BASE64
 diff --git a/toys/other/column.c b/toys/other/column.c
 new file mode 100644
 index 0000000..961c539
@@ -1046,6 +1835,19 @@ index 0000000..961c539
 +    xputc('\n');
 +  }
 +}
+diff --git a/toys/other/fmt.c b/toys/other/fmt.c
+index 0061cc0..889085a 100644
+--- a/toys/other/fmt.c
++++ b/toys/other/fmt.c
+@@ -9,7 +9,7 @@
+  * together runs of whitespace. No header/footer logic, no end-of-sentence
+  * double-space, preserves initial tab/space mix when indenting new lines.
+ 
+-USE_FMT(NEWTOY(fmt, "w#<0=75", TOYFLAG_USR|TOYFLAG_BIN))
++USE_FMT(NEWTOY(fmt, "w(width)#<0=75", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config FMT
+   bool "fmt"
 diff --git a/toys/other/join.c b/toys/other/join.c
 new file mode 100644
 index 0000000..09487a5
@@ -1269,6 +2071,485 @@ index 0000000..09487a5
 +  for (f = 0; f<2; f++) while (TT.next[f].text) alone(f);
 +  if (TT.unsorted) toys.exitval = 1;
 +}
+diff --git a/toys/other/numfmt.c b/toys/other/numfmt.c
+new file mode 100644
+index 0000000..a4ac63e
+--- /dev/null
++++ b/toys/other/numfmt.c
+@@ -0,0 +1,293 @@
++/* numfmt.c - numbers with units, for people or from people
++ *
++ * No standard.
++
++USE_NUMFMT(NEWTOY(numfmt, "(debug)(from):(from-unit):(to):(to-unit):(grouping)(header):;(field):(format):(round):(suffix):(padding)#(invalid):d(delimiter):z(zero-terminated)", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(1)))
++
++config NUMFMT
++  bool "numfmt"
++  default y
++  help
++    usage: numfmt [--from UNIT] [--to UNIT] [--field LIST] [-d CHAR] [OPTION...] [NUMBER...]
++
++    Convert numbers in the arguments or on stdin. UNIT is none, si (1K = 1000),
++    iec (1K = 1024), iec-i (1Ki = 1024), or for --from, auto (1K and 1Ki).
++
++    -d	CHAR between fields (default whitespace)
++    -z	Lines end with NUL, not newline
++    --field	Which fields to convert: 2 or 1,3 or 2-4 or 3- or - for all (default 1)
++    --format	Like printf's %f: "%.2f", "%'10.1f"
++    --from-unit, --to-unit	Size of a unit, instead of 1
++    --grouping	1,234,567
++    --header[=N]	Leave the first N lines (default 1) as they are
++    --invalid	What to do with what isn't a number: abort, fail, warn, ignore
++    --padding	Width, negative to align left
++    --round	up, down, from-zero (default), towards-zero, nearest
++    --suffix	Add STR to each number, and accept it
++*/
++
++#define FOR_numfmt
++#include "toys.h"
++
++GLOBALS(
++  char *d, *invalid;
++  long padding;
++  char *suffix, *round, *format, *field, *header, *to_unit, *to, *from_unit, *from;
++
++  char *before, *after;
++  int width, digits, zero, comma, status;
++)
++
++static char *units = "KMGTPEZYRQ";
++
++static long double unit_size(char *s)
++{
++  long double val = 1;
++  char *end = s;
++  int i, base = 1000;
++
++  if (!s) return 1;
++  if (isdigit(*s)) val = strtold(s, &end);
++  if (*end) {
++    if (!(s = strchr(units, toupper(*end)))) error_exit("invalid unit size: '%s'", end);
++    if (end[1]=='i' && !end[2]) base = 1024;
++    else if (end[1]) error_exit("invalid unit size: '%s'", end);
++    for (i = s-units; i>=0; i--) val *= base;
++  }
++  if (val<=0) error_exit("invalid unit size: '0'");
++
++  return val;
++}
++
++static long double rounded(long double val)
++{
++  char how = TT.round ? *TT.round : 'f';
++
++  // What isn't exact in binary is no reason to go up: 1.1 * 10 is 11.
++  if (fabsl(val-roundl(val))<fabsl(val)*1e-15L) return roundl(val);
++  if (how=='u') return ceill(val);
++  if (how=='d') return floorl(val);
++  if (how=='t') return truncl(val);
++  if (how=='n') return roundl(val);
++
++  return val<0 ? floorl(val) : ceill(val);
++}
++
++static int in_list(int n)
++{
++  char *s = TT.field ? : "1";
++  long from, to;
++
++  for (;;) {
++    from = isdigit(*s) ? strtol(s, &s, 10) : 1;
++    to = from;
++    if (*s=='-') to = isdigit(*++s) ? strtol(s, &s, 10) : LONG_MAX;
++    if ((*s && *s!=',') || from<1 || to<from) error_exit("invalid field list: '%s'", TT.field);
++    if (n>=from && n<=to) return 1;
++    if (!*s++) return 0;
++  }
++}
++
++static void problem(char *msg, char *text)
++{
++  char *how = TT.invalid ? : "abort";
++
++  if (*how=='i') return;
++  if (*how=='a') {
++    toys.exitval = 2;
++    fflush(stdout);
++    error_exit(msg, text);
++  }
++  error_msg(msg, text);
++  toys.exitval = 0;
++  if (*how=='f') TT.status = 2;
++}
++
++// Convert one number, or 0 when it isn't one.
++static char *convert(char *text)
++{
++  char *s, *end, num[128], unit[4] = "", *out, *p, *q;
++  long double val, scale;
++  int i, len, digits = 0, base, power = 0;
++
++  if (*(s = text)=='-' || *s=='+') s++;
++  if (!isdigit(*s) && *s!='.') return problem("invalid number: '%s'", text), (char *)0;
++  while (isdigit(*s)) s++;
++  if (*s=='.') while (isdigit(*++s)) digits++;
++  len = s-text;
++  if (len>100) return problem("value too large to be converted: '%s'", text), (char *)0;
++  memcpy(num, text, len);
++  num[len] = 0;
++  val = strtold(num, &end);
++  if (*end) return problem("invalid number: '%s'", text), (char *)0;
++  while (isspace(*s)) s++;
++
++  if (*s && (!TT.suffix || strcmp(s, TT.suffix))) {
++    if (!TT.from || !strcmp(TT.from, "none")) {
++      problem(strchr(units, toupper(*s)) ? "rejecting suffix in input: '%s' (consider using --from)"
++        : "invalid suffix in input: '%s'", text);
++      return 0;
++    }
++    if (!(p = strchr(units, toupper(*s)))) return problem("invalid suffix in input: '%s'", text), (char *)0;
++    s++;
++    base = strcmp(TT.from, "si") ? 1024 : 1000;
++    if (!strcmp(TT.from, "auto") && *s!='i') base = 1000;
++    if (!strcmp(TT.from, "iec-i") && *s!='i')
++      return problem("missing 'i' suffix in input: '%s' (e.g Ki/Mi/Gi)", text), (char *)0;
++    if (*s=='i' && (!strcmp(TT.from, "auto") || !strcmp(TT.from, "iec-i"))) s++;
++    if (*s && (!TT.suffix || strcmp(s, TT.suffix)))
++      return problem("invalid suffix in input: '%s'", text), (char *)0;
++    for (i = p-units; i>=0; i--) val *= base;
++    digits = 0;
++  }
++  if (TT.from_unit || TT.to_unit) {
++    val = val*unit_size(TT.from_unit)/unit_size(TT.to_unit);
++    digits = 0;
++  }
++
++  if (TT.to && strcmp(TT.to, "none")) {
++    base = strcmp(TT.to, "si") ? 1024 : 1000;
++    for (scale = 1; fabsl(val)/scale>=base && power<10; power++) scale *= base;
++    // One decimal below 10, like ls -h. Rounding can make it a unit bigger.
++    for (;;) {
++      val /= scale;
++      digits = TT.digits>=0 ? TT.digits : power && fabsl(val)<10;
++      for (scale = 1, i = 0; i<digits; i++) scale *= 10;
++      val = rounded(val*scale)/scale;
++      if (TT.digits<0 && digits && fabsl(val)>=10) digits = 0;
++      if (fabsl(val)<base || power==10) break;
++      power++;
++      scale = base;
++      if (TT.digits<0 && val/scale<10) digits = 1;
++    }
++    if (power) sprintf(unit, "%c%s", units[power-1],
++      strcmp(TT.to, "iec-i") ? "" : "i");
++  } else {
++    if (TT.digits>=0) digits = TT.digits;
++    for (scale = 1, i = 0; i<digits; i++) scale *= 10;
++    val = rounded(val*scale)/scale;
++  }
++
++  sprintf(num, "%.*Lf", digits, val);
++  out = xmalloc(3*strlen(num)+64+(TT.suffix ? strlen(TT.suffix) : 0));
++  if (TT.comma) {
++    for (p = num, q = out; *p=='-'; ) *q++ = *p++;
++    for (i = strcspn(p, "."); i>0; i--) {
++      *q++ = *p++;
++      if (i>1 && i%3==1) *q++ = ',';
++    }
++    strcpy(q, p);
++  } else strcpy(out, num);
++  strcat(out, unit);
++  if (TT.suffix) strcat(out, TT.suffix);
++
++  return out;
++}
++
++static void show(char *num, int width)
++{
++  int len = strlen(num), left = width<0;
++
++  width = abs(width);
++  printf("%s", TT.before);
++  if (!left) for (; len<width; len++) putchar(TT.zero ? '0' : ' ');
++  printf("%s", num);
++  if (left) for (; len<width; len++) putchar(' ');
++  printf("%s", TT.after);
++}
++
++static void do_line(char *line)
++{
++  char *s = line, *text, *num, old;
++  int n = 1, width;
++
++  for (;; n++) {
++    char *start = s;
++
++    if (TT.d) s += strcspn(s, TT.d);
++    else {
++      while (isspace(*s)) s++;
++      while (*s && !isspace(*s)) s++;
++    }
++    old = *s;
++    *s = 0;
++    if (!in_list(n) || !*start) printf("%s", start);
++    else {
++      for (text = start; isspace(*text); text++);
++      width = TT.width;
++      // Keep columns lined up.
++      if (!width && !TT.d && (text>start || n>1)) width = s-start;
++      if ((num = convert(text))) {
++        show(num, width);
++        free(num);
++      } else printf("%s", start);
++    }
++    if (!old) break;
++    putchar(old);
++    s++;
++  }
++}
++
++static void parse_format(void)
++{
++  char *s, *p;
++
++  TT.before = TT.after = "";
++  TT.digits = -1;
++  TT.width = TT.padding;
++  TT.comma = FLAG(grouping);
++  if (!(s = TT.format)) return;
++  TT.before = xzalloc(strlen(s)+1);
++  for (p = TT.before; *s; *p++ = *s++) if (*s=='%') {
++    if (s[1]!='%') break;
++    s++;
++  }
++  if (!*s++) error_exit("format '%s' has no %% directive", TT.format);
++  for (;; s++) {
++    if (*s=='\'') TT.comma = 1;
++    else if (*s=='0') TT.zero = 1;
++    else if (*s!=' ') break;
++  }
++  if (*s=='-' || isdigit(*s)) TT.width = strtol(s, &s, 10);
++  if (*s=='.') TT.digits = strtol(s+1, &s, 10);
++  if (*s++!='f') error_exit("invalid format '%s', directive must be %%[0]['][-][N][.][N]f", TT.format);
++  TT.after = s;
++}
++
++static void check(char *opt, char *val, char *ok)
++{
++  if (!val) return;
++  for (; *ok; ok += strlen(ok)+1) if (!strcmp(ok, val)) return;
++  error_exit("invalid argument '%s' for '--%s'", val, opt);
++}
++
++void numfmt_main(void)
++{
++  char *line = 0, **arg, end = FLAG(z) ? 0 : '\n';
++  size_t size = 0;
++  ssize_t len;
++  long header = FLAG(header) ? TT.header ? atolx_range(TT.header, 1, LONG_MAX) : 1 : 0;
++
++  check("from", TT.from, "none\0si\0iec\0iec-i\0auto\0");
++  check("to", TT.to, "none\0si\0iec\0iec-i\0");
++  check("round", TT.round, "up\0down\0from-zero\0towards-zero\0nearest\0");
++  check("invalid", TT.invalid, "abort\0fail\0warn\0ignore\0");
++  parse_format();
++  if (TT.comma && TT.to && strcmp(TT.to, "none")) error_exit("grouping cannot be combined with --to");
++  if (TT.d && strlen(TT.d)>1) error_exit("the delimiter must be a single character");
++
++  if (toys.optc) for (arg = toys.optargs; *arg; arg++) {
++    do_line(*arg);
++    putchar(end);
++  } else while (0<(len = getdelim(&line, &size, end, stdin))) {
++    int nl = line[len-1]==end;
++
++    if (nl) line[--len] = 0;
++    if (header) {
++      header--;
++      printf("%s", line);
++    } else do_line(line);
++    if (nl) putchar(end);
++  }
++  toys.exitval = TT.status;
++}
+diff --git a/toys/other/pwgen.c b/toys/other/pwgen.c
+index ded3df8..c69eef9 100644
+--- a/toys/other/pwgen.c
++++ b/toys/other/pwgen.c
+@@ -1,6 +1,6 @@
+ /* pwgen.c - A password generator.
+  *
+- * Copyright 2020 Moritz Röhrich <moritz@ildefons.de>
++ * Copyright 2020 Moritz Rï¿½hrich <moritz@ildefons.de>
+ 
+ USE_PWGEN(NEWTOY(pwgen, ">2r(remove):c(capitalize)n(numerals)y(symbols)s(secure)B(ambiguous)h(help)C1vA(no-capitalize)0(no-numerals)[-cA][-n0][-C1]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+diff --git a/toys/other/readlink.c b/toys/other/readlink.c
+index fb4460d..204be1e 100644
+--- a/toys/other/readlink.c
++++ b/toys/other/readlink.c
+@@ -2,8 +2,8 @@
+  *
+  * Copyright 2007 Rob Landley <rob@landley.net>
+ 
+-USE_READLINK(NEWTOY(readlink, "<1vnf(canonicalize)emqz[-mef][-qv]", TOYFLAG_USR|TOYFLAG_BIN))
+-USE_REALPATH(NEWTOY(realpath, "<1(relative-base):R(relative-to):s(no-symlinks)LPemqz[-Ps][-LP][-me]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_READLINK(NEWTOY(readlink, "<1v(verbose)s(silent)n(no-newline)f(canonicalize)e(canonicalize-existing)m(canonicalize-missing)q(quiet)z(zero)[-mef][-qv]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_REALPATH(NEWTOY(realpath, "<1(relative-base):R(relative-to):s(strip)(no-symlinks)L(logical)P(physical)e(canonicalize-existing)m(canonicalize-missing)q(quiet)z(zero)[-Ps][-LP][-me]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config READLINK
+   bool "readlink"
+diff --git a/toys/other/shuf.c b/toys/other/shuf.c
+index fe8230f..cb087c9 100644
+--- a/toys/other/shuf.c
++++ b/toys/other/shuf.c
+@@ -4,18 +4,21 @@
+  *
+  * See https://man7.org/linux/man-pages/man1/shuf.1.html
+ 
+-USE_SHUF(NEWTOY(shuf, "zen#<0", TOYFLAG_USR|TOYFLAG_BIN))
++USE_SHUF(NEWTOY(shuf, "i(input-range):o(output):r(repeat)z(zero-terminated)e(echo)n(head-count)#<0", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config SHUF
+   bool "shuf"
+   default y
+   help
+-    usage: shuf [-ze] [-n COUNT] [FILE...]
++    usage: shuf [-erz] [-n COUNT] [-o FILE] [-i LOW-HIGH] [FILE...]
+ 
+     Write lines of input to output in random order.
+ 
+     -z	Input/output lines are NUL terminated.
+     -n	Stop after COUNT many output lines.
++    -i	Shuffle the numbers from LOW to HIGH
++    -o	Write to FILE
++    -r	Lines can come again, without end if there's no -n
+     -e	Echo mode: arguments are inputs to shuffle, not files to read.
+ */
+ 
+@@ -24,6 +27,7 @@ config SHUF
+ 
+ GLOBALS(
+   long n;
++  char *o, *i;
+ 
+   char **lines;
+   long count;
+@@ -45,19 +49,42 @@ static void do_shuf(int fd, char *name)
+ 
+ void shuf_main(void)
+ {
+-  if (FLAG(e)) {
++  int fd = 1;
++
++  if (TT.i) {
++    long long low, high, num;
++    char *s = strchr(TT.i+1, '-');
++
++    if (!s) error_exit("bad -i '%s'", TT.i);
++    *s++ = 0;
++    low = atolx(TT.i);
++    high = atolx(s);
++    if (toys.optc || high<low) error_exit("bad -i");
++    for (num = low; num<=high; num++) {
++      char *line = xmprintf("%lld%s", num, "\n"+FLAG(z));
++
++      do_shuf_line(&line, 0);
++    }
++  } else if (FLAG(e)) {
+     TT.lines = toys.optargs;
+     TT.count = toys.optc;
+   } else loopfiles(toys.optargs, do_shuf);
+ 
+-  if (!FLAG(n) || TT.n>TT.count) TT.n = TT.count;
++  if (!TT.count && FLAG(r) && TT.n) error_exit("no lines to repeat");
++  if (FLAG(r) ? !FLAG(n) : !FLAG(n) || TT.n>TT.count) TT.n = FLAG(r) ? LONG_MAX : TT.count;
++  if (TT.o) fd = xcreate(TT.o, O_CREAT|O_TRUNC|O_WRONLY, 0666);
+ 
+   srandom(millitime());
+   while (TT.n--) {
+     long ll = random()%TT.count;
+-    writeall(1, TT.lines[ll], strlen(TT.lines[ll])+FLAG(z));
+-    if (!FLAG(e)) free(TT.lines[ll]);
+-    else if (!FLAG(z)) writeall(1, "\n", 1);
++    char *line = TT.lines[ll];
++    int len = strlen(line);
++
++    if (len+FLAG(z)!=writeall(fd, line, len+FLAG(z))) xexit();
++    // The last line of a file may have no end.
++    if (!FLAG(z) && (!len || line[len-1]!='\n')) writeall(fd, "\n", 1);
++    if (FLAG(r)) continue;
++    if (!FLAG(e)) free(line);
+     TT.lines[ll] = TT.lines[--TT.count];
+   }
+ }
+diff --git a/toys/other/stat.c b/toys/other/stat.c
+index 463aa46..3751387 100644
+--- a/toys/other/stat.c
++++ b/toys/other/stat.c
+@@ -2,7 +2,7 @@
+  * Copyright 2012 <warior.linux@gmail.com>
+  * Copyright 2013 <anand.sinha85@gmail.com>
+ 
+-USE_STAT(NEWTOY(stat, "<1c:(format)fLt", TOYFLAG_BIN))
++USE_STAT(NEWTOY(stat, "<1(printf):c:(format)f(file-system)L(dereference)t(terse)", TOYFLAG_BIN))
+ 
+ config STAT
+   bool stat
+@@ -41,7 +41,7 @@ config STAT
+ #include "toys.h"
+ 
+ GLOBALS(
+-  char *c;
++  char *c, *printf;
+ 
+   union {
+     struct stat st;
+@@ -174,6 +174,7 @@ void stat_main(void)
+       "Access: %x\nModify: %y\nChange: %z";
+ 
+   if (FLAG(c)) format = TT.c;
++  if (TT.printf) format = TT.printf;
+ 
+   // loop through files listed on command line
+   for (i = 0; toys.optargs[i]; i++) {
+@@ -188,7 +189,16 @@ void stat_main(void)
+ 
+     // parse format and print what it says
+     for (f = format; *f; f++) {
+-      if (*f != '%' || !f[1]) putchar(*f);
++      if (TT.printf && *f=='\\' && f[1]) {
++        char *s = f+1;
++        int c = unescape(*s);
++
++        if (*s=='0' && !s[1]) c = 0;
++        if (c || *s=='0') {
++          putchar(c);
++          f++;
++        } else putchar(*f);
++      } else if (*f != '%' || !f[1]) putchar(*f);
+       else if (f[1]=='%') putchar(*f++);
+       else {
+         f = next_printf(f, &TT.pattern);
+@@ -199,6 +209,6 @@ void stat_main(void)
+         else print_stat(*f);
+       }
+     }
+-    xputc('\n');
++    if (!TT.printf) xputc('\n');
+   }
+ }
+diff --git a/toys/other/timeout.c b/toys/other/timeout.c
+index 4c4288e..08f5d40 100644
+--- a/toys/other/timeout.c
++++ b/toys/other/timeout.c
+@@ -4,7 +4,7 @@
+  *
+  * No standard
+ 
+-USE_TIMEOUT(NEWTOY(timeout, "<2^(foreground)(preserve-status)vk:s(signal):i", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(125)))
++USE_TIMEOUT(NEWTOY(timeout, "<2^(foreground)(preserve-status)v(verbose)k(kill-after):s(signal):i", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(125)))
+ 
+ config TIMEOUT
+   bool "timeout"
 diff --git a/toys/other/tree.c b/toys/other/tree.c
 new file mode 100644
 index 0000000..b9bf407
@@ -1399,6 +2680,782 @@ index 0000000..b9bf407
 +    xputc('\n');
 +  }
 +}
+diff --git a/toys/other/truncate.c b/toys/other/truncate.c
+index 42ab69c..51c0739 100644
+--- a/toys/other/truncate.c
++++ b/toys/other/truncate.c
+@@ -2,7 +2,7 @@
+  *
+  * Copyright 2011 Rob Landley <rob@landley.net>
+ 
+-USE_TRUNCATE(NEWTOY(truncate, "<1s:|c", TOYFLAG_USR|TOYFLAG_BIN))
++USE_TRUNCATE(NEWTOY(truncate, "<1r(reference):o(io-blocks)s(size):c(no-create)", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config TRUNCATE
+   bool "truncate"
+@@ -24,7 +24,7 @@ config TRUNCATE
+ #include "toys.h"
+ 
+ GLOBALS(
+-  char *s;
++  char *s, *r;
+ 
+   long long size;
+   int type;
+@@ -55,6 +55,15 @@ void truncate_main(void)
+ {
+   int cr = !FLAG(c);
+ 
++  if (!TT.s && !TT.r) help_exit("need -s or -r");
++  if (TT.r) {
++    struct stat st;
++
++    xstat(TT.r, &st);
++    // -s can be relative to it
++    if (TT.s && strchr("+-<>/%", *TT.s)) error_exit("-r with a relative -s isn't supported");
++    TT.s = xmprintf("%lld", (long long)st.st_size);
++  }
+   if (-1 != (TT.type = stridx("+-<>/%", *TT.s))) TT.s++;
+   TT.size = atolx(TT.s);
+ 
+diff --git a/toys/other/zip.c b/toys/other/zip.c
+new file mode 100644
+index 0000000..966c03b
+--- /dev/null
++++ b/toys/other/zip.c
+@@ -0,0 +1,574 @@
++/* zip.c - make and read zip files
++ *
++ * See https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT
++ *
++ * Not here: passwords, files over 4 GB (zip64), and methods other than deflate.
++
++USE_ZIP(NEWTOY(zip, "9876543210Dijqrx", TOYFLAG_USR|TOYFLAG_BIN))
++USE_UNZIP(NEWTOY(unzip, "<1d:1Zjlnopqtvx", TOYFLAG_USR|TOYFLAG_BIN))
++
++config ZIP
++  bool "zip"
++  default y
++  help
++    usage: zip [-Djqr] ARCHIVE [FILE...] [-i PATTERN...] [-x PATTERN...]
++
++    Put files into a zip file, or replace the ones in it. ARCHIVE "-" is stdout.
++
++    -D	No entries for folders
++    -i	Only the files that match
++    -j	Without the names of the folders
++    -q	Quiet
++    -r	Folders with everything in them
++    -x	Not the files that match
++
++config UNZIP
++  bool "unzip"
++  default y
++  help
++    usage: unzip [-jlnopqtZ1] [-d DIR] ARCHIVE [MEMBER...] [-x PATTERN...]
++
++    Get files out of a zip file.
++
++    -d	Put the files in DIR
++    -j	Without the names of the folders
++    -l	List what's in it
++    -n	Keep files that are there already
++    -o	Replace files that are there already
++    -p	Print the files
++    -q	Quiet
++    -t	Test
++    -x	Not the files that match
++    -Z1	Only list the names
++*/
++
++#define FOR_zip
++#include "toys.h"
++
++struct zipentry {
++  char *name;
++  unsigned flags, method, time, date, crc, csize, usize, attr, made, off, old;
++};
++
++GLOBALS(
++  char *d;
++
++  struct zipentry *e;
++  unsigned n;
++  int fd, out;
++  char **inc, **exc;
++)
++
++static void put(char **p, unsigned val, int size)
++{
++  while (size--) {
++    *(*p)++ = val;
++    val >>= 8;
++  }
++}
++
++// A file for data on its way, without a name.
++static int scratch(void)
++{
++  char *name, *s = xmprintf("%s/zip", getenv("TMPDIR") ? : "/tmp");
++  int fd = xtempfile(s, &name);
++
++  unlink(name);
++  free(name);
++  free(s);
++
++  return fd;
++}
++
++// The words after -x or -i, up to the next option, are patterns. The others
++// stay in optargs.
++static char **patterns(char opt)
++{
++  char **list = xzalloc((toys.optc+1)*sizeof(char *)), **a;
++  int i, j, n = 0, in = 0;
++
++  for (a = toys.argv+1; *a; a++) {
++    if (**a=='-' && (*a)[1]) {
++      in = (*a)[1]!='-' && strchr(*a, opt) && (*a)[strlen(*a)-1]==opt;
++      continue;
++    }
++    if (!in) continue;
++    for (i = 0; i<toys.optc; i++) if (toys.optargs[i]==*a) {
++      list[n++] = *a;
++      for (j = i; j<toys.optc; j++) toys.optargs[j] = toys.optargs[j+1];
++      toys.optc--;
++      break;
++    }
++  }
++
++  return list;
++}
++
++static int matches(char **list, char *name)
++{
++  for (; *list; list++) if (!fnmatch(*list, name, 0)) return 1;
++
++  return 0;
++}
++
++// Read the list at the end of the zip file.
++static int read_list(char *name)
++{
++  long long size = lseek(TT.fd, 0, SEEK_END), at, len, start, shift;
++  char *buf, *p, *end;
++  unsigned i, n;
++
++  if (size<22) return 0;
++  len = minof(size, 65557);
++  buf = xmalloc(len);
++  xlseek(TT.fd, at = size-len, SEEK_SET);
++  xreadall(TT.fd, buf, len);
++  for (p = buf+len-22; p>=buf; p--) if (!memcmp(p, "PK\5\6", 4)) break;
++  if (p<buf) return 0;
++  n = peek_le(p+10, 2);
++  len = peek_le(p+12, 4);
++  start = peek_le(p+16, 4);
++  if (n==0xffff || start==0xffffffff) error_exit("%s: zip64 isn't supported", name);
++  // Something may have been put in front of the file.
++  shift = at+(p-buf)-len-start;
++  if (shift<0) return 0;
++  free(buf);
++
++  buf = xmalloc(len);
++  xlseek(TT.fd, start+shift, SEEK_SET);
++  xreadall(TT.fd, buf, len);
++  TT.e = xzalloc((n+1)*sizeof(struct zipentry));
++  for (i = 0, p = buf, end = buf+len; i<n; i++) {
++    struct zipentry *e = TT.e+i;
++    unsigned nl, more;
++
++    if (end-p<46 || memcmp(p, "PK\1\2", 4)) error_exit("%s: damaged", name);
++    e->made = peek_le(p+4, 2);
++    e->flags = peek_le(p+8, 2);
++    e->method = peek_le(p+10, 2);
++    e->time = peek_le(p+12, 2);
++    e->date = peek_le(p+14, 2);
++    e->crc = peek_le(p+16, 4);
++    e->csize = peek_le(p+20, 4);
++    e->usize = peek_le(p+24, 4);
++    nl = peek_le(p+28, 2);
++    more = peek_le(p+30, 2)+peek_le(p+32, 2);
++    e->attr = peek_le(p+38, 4);
++    e->off = peek_le(p+42, 4)+shift;
++    e->old = 1;
++    if (end-p<46+nl+more) error_exit("%s: damaged", name);
++    e->name = xstrndup(p+46, nl);
++    p += 46+nl+more;
++  }
++  free(buf);
++  TT.n = n;
++
++  return 1;
++}
++
++// Go to an entry's data.
++static void seek_data(struct zipentry *e)
++{
++  char h[30];
++
++  xlseek(TT.fd, e->off, SEEK_SET);
++  xreadall(TT.fd, h, 30);
++  if (memcmp(h, "PK\3\4", 4)) error_exit("%s: damaged", e->name);
++  xlseek(TT.fd, peek_le(h+26, 2)+peek_le(h+28, 2), SEEK_CUR);
++}
++
++static void add_file(char *path)
++{
++  struct zipentry *e, was;
++  struct stat st;
++  struct tm tm;
++  char *name = path, h[30], *p = h;
++  int in = -1, tmp, had = 0;
++  unsigned i;
++  long long len;
++
++  if (stat(path, &st)) {
++    perror_msg("%s", path);
++    toys.exitval = 18;
++    return;
++  }
++  while (strstart(&name, "./") || *name=='/') while (*name=='/') name++;
++  if (!*name || !strcmp(name, ".")) return;
++  if (S_ISDIR(st.st_mode)) {
++    if (FLAG(D) || FLAG(j)) return;
++    name = xmprintf("%s%s", name, name[strlen(name)-1]=='/' ? "" : "/");
++  } else name = xstrdup(FLAG(j) ? getbasename(name) : name);
++  if ((*TT.inc && !matches(TT.inc, name)) || matches(TT.exc, name)) return free(name);
++  if (st.st_size>=0xffffffffLL) error_exit("%s: too big", path);
++
++  for (i = 0; i<TT.n; i++) if (!strcmp(TT.e[i].name, name)) break;
++  if (i<TT.n) {
++    // Named twice in the same command.
++    if (!TT.e[i].old) return free(name);
++    had++;
++  } else {
++    TT.e = xrealloc(TT.e, (TT.n+1)*sizeof(*e));
++    TT.n++;
++  }
++  e = TT.e+i;
++  was = *e;
++  memset(e, 0, sizeof(*e));
++  e->name = name;
++  localtime_r(&st.st_mtime, &tm);
++  if (tm.tm_year<80) tm.tm_year = 80, tm.tm_mon = 0, tm.tm_mday = 1;
++  e->time = tm.tm_hour<<11|tm.tm_min<<5|tm.tm_sec/2;
++  e->date = (tm.tm_year-80)<<9|(tm.tm_mon+1)<<5|tm.tm_mday;
++  e->attr = (st.st_mode<<16)|(S_ISDIR(st.st_mode) ? 16 : 0);
++  e->made = 3<<8|30;
++  for (p = name; *p; p++) if (*p&0x80) e->flags = 1<<11;
++
++  tmp = -1;
++  if (S_ISREG(st.st_mode)) {
++    if (-1==(in = open(path, O_RDONLY))) {
++      perror_msg("%s", path);
++      toys.exitval = 18;
++      if (had) *e = was;
++      else TT.n--;
++      return;
++    }
++    tmp = scratch();
++    e->usize = gzip_fd(in, tmp);
++    len = lseek(tmp, 0, SEEK_CUR);
++    xlseek(tmp, len-8, SEEK_SET);
++    xreadall(tmp, h, 4);
++    e->crc = peek_le(h, 4);
++    // 10 bytes of header and 8 at the end are gzip's.
++    if (len-18<e->usize && !FLAG(0)) {
++      e->method = 8;
++      e->csize = len-18;
++      xlseek(tmp, 10, SEEK_SET);
++    } else {
++      e->csize = e->usize;
++      xlseek(in, 0, SEEK_SET);
++    }
++  }
++
++  e->off = lseek(TT.out, 0, SEEK_CUR);
++  p = h;
++  put(&p, 0x04034b50, 4);
++  put(&p, 20, 2);
++  put(&p, e->flags, 2);
++  put(&p, e->method, 2);
++  put(&p, e->time, 2);
++  put(&p, e->date, 2);
++  put(&p, e->crc, 4);
++  put(&p, e->csize, 4);
++  put(&p, e->usize, 4);
++  put(&p, strlen(name), 2);
++  put(&p, 0, 2);
++  xwrite(TT.out, h, 30);
++  xwrite(TT.out, name, strlen(name));
++  if (e->csize) xsendfile_len(e->method ? tmp : in, TT.out, e->csize);
++  if (tmp!=-1) close(tmp);
++  if (in!=-1) close(in);
++  if (!FLAG(q)) dprintf(strcmp(*toys.optargs, "-") ? 1 : 2, "%s: %s (%s %d%%)\n",
++    had ? "updating" : "  adding", name, e->method ? "deflated" : "stored",
++    e->method ? (int)(100.0*(e->usize-(double)e->csize)/e->usize+.5) : 0);
++}
++
++static int add_node(struct dirtree *node)
++{
++  char *path;
++
++  if (!dirtree_notdotdot(node)) return 0;
++  path = dirtree_path(node, 0);
++  add_file(path);
++  free(path);
++
++  return S_ISDIR(node->st.st_mode) ? DIRTREE_RECURSE|DIRTREE_SYMFOLLOW : 0;
++}
++
++static void add_arg(char *path)
++{
++  int len = strlen(path);
++
++  while (len>1 && path[len-1]=='/') path[--len] = 0;
++  if (!FLAG(r)) add_file(path);
++  else dirtree_flagread(path, DIRTREE_SYMFOLLOW, add_node);
++}
++
++void zip_main(void)
++{
++  char *name, *tmp = 0, h[46], *p;
++  unsigned i, n = 0, start, end;
++  int std;
++
++  TT.inc = patterns('i');
++  TT.exc = patterns('x');
++  if (!toys.optc) help_exit("need a name for the zip file");
++  name = *toys.optargs;
++  std = !strcmp(name, "-");
++  TT.fd = -1;
++  if (!std) {
++    if (!strchr(getbasename(name), '.')) name = xmprintf("%s.zip", name);
++    if (-1!=(TT.fd = open(name, O_RDONLY)) && !read_list(name))
++      error_exit("%s: not a zip file", name);
++    TT.out = xtempfile(name, &tmp);
++  } else TT.out = scratch();
++
++  // What was in it stays, unless there's a new one.
++  for (i = 1; i<toys.optc; i++) add_arg(toys.optargs[i]);
++  for (i = 0; i<TT.n; i++) if (!TT.e[i].old) n++;
++  if (!n) {
++    if (tmp) unlink(tmp);
++    toys.exitval = 0;
++    error_msg("nothing to do! (%s)", name);
++    toys.exitval = 12;
++    return;
++  }
++  for (i = 0; i<TT.n; i++) {
++    struct zipentry *e = TT.e+i;
++    unsigned at = lseek(TT.out, 0, SEEK_CUR);
++
++    if (!e->old) continue;
++    xlseek(TT.fd, e->off, SEEK_SET);
++    xreadall(TT.fd, h, 30);
++    // The sizes may only be behind the data. Here they can be in front.
++    p = h+6;
++    e->flags &= ~8;
++    put(&p, e->flags, 2);
++    p = h+14;
++    put(&p, e->crc, 4);
++    put(&p, e->csize, 4);
++    put(&p, e->usize, 4);
++    xwrite(TT.out, h, 30);
++    xsendfile_len(TT.fd, TT.out, peek_le(h+26, 2)+peek_le(h+28, 2)+(long long)e->csize);
++    e->off = at;
++  }
++
++  start = lseek(TT.out, 0, SEEK_CUR);
++  for (i = 0; i<TT.n; i++) {
++    struct zipentry *e = TT.e+i;
++
++    p = h;
++    put(&p, 0x02014b50, 4);
++    put(&p, e->made, 2);
++    put(&p, 20, 2);
++    put(&p, e->flags, 2);
++    put(&p, e->method, 2);
++    put(&p, e->time, 2);
++    put(&p, e->date, 2);
++    put(&p, e->crc, 4);
++    put(&p, e->csize, 4);
++    put(&p, e->usize, 4);
++    put(&p, strlen(e->name), 2);
++    put(&p, 0, 4);
++    put(&p, 0, 4);
++    put(&p, e->attr, 4);
++    put(&p, e->off, 4);
++    xwrite(TT.out, h, 46);
++    xwrite(TT.out, e->name, strlen(e->name));
++  }
++  end = lseek(TT.out, 0, SEEK_CUR);
++  p = h;
++  put(&p, 0x06054b50, 4);
++  put(&p, 0, 4);
++  put(&p, TT.n, 2);
++  put(&p, TT.n, 2);
++  put(&p, end-start, 4);
++  put(&p, start, 4);
++  put(&p, 0, 2);
++  xwrite(TT.out, h, 22);
++
++  if (std) {
++    xlseek(TT.out, 0, SEEK_SET);
++    xsendfile(TT.out, 1);
++  } else {
++    i = umask(0);
++    umask(i);
++    fchmod(TT.out, 0666&~i);
++    xrename(tmp, name);
++  }
++}
++
++#define FOR_unzip
++#include "generated/flags.h"
++
++// The data of an entry, checked. Returns whether that worked.
++static int get_data(struct zipentry *e, int out)
++{
++  char h[18] = "\x1f\x8b\x08";
++  int tmp, sink = out, x = 0;
++  char *p = h+10;
++
++  if (e->flags&1) {
++    error_msg("%s: needs a password, which isn't supported", e->name);
++    return 0;
++  }
++  if (e->method && e->method!=8) {
++    error_msg("%s: compression method %u isn't supported", e->name, e->method);
++    return 0;
++  }
++  seek_data(e);
++  if (!e->method) {
++    // Through gzip and back only to have it checked would be slow.
++    unsigned table[256], crc = ~0, len = e->csize, i;
++    int n;
++
++    crc_init(table, 1);
++    for (; len; len -= n) {
++      if (1>(n = read(TT.fd, toybuf, minof(len, sizeof(toybuf))))) break;
++      for (i = 0; i<n; i++) crc = table[(crc^toybuf[i])&0xff]^(crc>>8);
++      if (out!=-1) xwrite(out, toybuf, n);
++    }
++    if (!len && ~crc==e->crc) return 1;
++    error_msg("%s: damaged", e->name);
++    return 0;
++  }
++
++  tmp = scratch();
++  xwrite(tmp, h, 10);
++  xsendfile_len(TT.fd, tmp, e->csize);
++  put(&p, e->crc, 4);
++  put(&p, e->usize, 4);
++  xwrite(tmp, h+10, 8);
++  xlseek(tmp, 0, SEEK_SET);
++  if (out==-1) sink = xopen("/dev/null", O_WRONLY);
++  WOULD_EXIT(x, gunzip_fd(tmp, sink));
++  close(tmp);
++  if (out==-1) close(sink);
++  if (x) error_msg("%s: damaged", e->name);
++
++  return !x;
++}
++
++static time_t entry_time(struct zipentry *e, struct tm *tm)
++{
++  memset(tm, 0, sizeof(*tm));
++  tm->tm_year = 80+(e->date>>9);
++  tm->tm_mon = (e->date>>5&15)-1;
++  tm->tm_mday = e->date&31;
++  tm->tm_hour = e->time>>11;
++  tm->tm_min = e->time>>5&63;
++  tm->tm_sec = (e->time&31)*2;
++  tm->tm_isdst = -1;
++
++  return mktime(tm);
++}
++
++static void extract(struct zipentry *e)
++{
++  char *name = e->name, *path, *s;
++  struct timespec ts[2] = {{0}};
++  int fd, mode = e->made>>8==3 ? e->attr>>16 : 0, len = strlen(name);
++  struct tm tm;
++
++  // No way out of the folder it's meant for.
++  while (*name=='/') name++;
++  for (s = name; s; s = strchr(s, '/')) {
++    while (*s=='/') s++;
++    if (*s=='.' && s[1]=='.' && (!s[2] || s[2]=='/')) {
++      error_msg("%s: has .. in its name, left out", e->name);
++      return;
++    }
++  }
++  if (len && e->name[len-1]=='/') {
++    if (FLAG(j)) return;
++    path = xmprintf("%s%s%s", TT.d ? : "", TT.d ? "/" : "", name);
++    if (access(path, F_OK) && !FLAG(q)) printf("   creating: %s\n", path);
++    if (mkpathat(AT_FDCWD, path, 0777, MKPATHAT_MAKE|MKPATHAT_MKLAST)) perror_msg("%s", path);
++    return free(path);
++  }
++  if (FLAG(j)) name = getbasename(name);
++  path = xmprintf("%s%s%s", TT.d ? : "", TT.d ? "/" : "", name);
++  if (!access(path, F_OK)) {
++    if (!FLAG(o)) {
++      fflush(stdout);
++      if (!FLAG(n)) error_msg("%s is there already: -o replaces it, -n keeps it", path);
++      return free(path);
++    }
++    unlink(path);
++  }
++  if (mkpath(path) || -1==(fd = open(path, O_CREAT|O_TRUNC|O_WRONLY, mode&0777 ? : 0666))) {
++    perror_msg("%s", path);
++    return free(path);
++  }
++  if (!FLAG(q)) {
++    printf("%s: %-22s  \n", e->method ? "  inflating" : " extracting", path);
++    fflush(stdout);
++  }
++  get_data(e, fd);
++  ts[0].tv_sec = ts[1].tv_sec = entry_time(e, &tm);
++  futimens(fd, ts);
++  close(fd);
++  free(path);
++}
++
++void unzip_main(void)
++{
++  char *name, *found;
++  unsigned i, j, files = 0, bad = 0, list;
++  unsigned long long total = 0;
++  struct tm tm;
++
++  TT.exc = patterns('x');
++  if (!toys.optc) help_exit("need a zip file");
++  name = *toys.optargs;
++  if (-1==(TT.fd = open(name, O_RDONLY))) {
++    char *s = xmprintf("%s.zip", name);
++
++    if (-1==(TT.fd = open(s, O_RDONLY))) {
++      error_msg("cannot find or open %s, or %s", name, s);
++      toys.exitval = 9;
++      return;
++    }
++    name = s;
++  }
++  if (!read_list(name)) {
++    error_msg("%s: not a zip file", name);
++    toys.exitval = 9;
++    return;
++  }
++  list = FLAG(l) || FLAG(v);
++  if (!FLAG(q) && !FLAG(p) && !FLAG(Z)) printf("Archive:  %s\n", name);
++  if (list && !FLAG(q)) printf("  Length      Date    Time    Name\n---------  ---------- -----   ----\n");
++  found = xzalloc(toys.optc);
++
++  for (i = 0; i<TT.n; i++) {
++    struct zipentry *e = TT.e+i;
++
++    if (toys.optc>1) {
++      int hit = 0;
++
++      for (j = 1; j<toys.optc; j++)
++        if (!fnmatch(toys.optargs[j], e->name, 0) || !strcmp(toys.optargs[j], e->name))
++          hit = found[j] = 1;
++      if (!hit) continue;
++    }
++    if (matches(TT.exc, e->name)) continue;
++    files++;
++    total += e->usize;
++    if (FLAG(Z)) xputs(e->name);
++    else if (list) {
++      entry_time(e, &tm);
++      printf("%9u  %04d-%02d-%02d %02d:%02d   %s\n", e->usize, tm.tm_year+1900,
++        tm.tm_mon+1, tm.tm_mday, tm.tm_hour, tm.tm_min, e->name);
++    } else if (FLAG(t)) {
++      int ok = get_data(e, -1);
++
++      if (!ok) bad++;
++      if (!FLAG(q)) printf("    testing: %-22s  %s\n", e->name, ok ? "OK" : "damaged");
++    } else if (FLAG(p)) {
++      if (!e->usize) continue;
++      fflush(stdout);
++      get_data(e, 1);
++    } else extract(e);
++  }
++  if (list && !FLAG(q)) printf("---------                     -------\n%9llu                     %u file%s\n",
++    total, files, files==1 ? "" : "s");
++  if (FLAG(t)) {
++    if (bad) printf("At least one error was detected in %s.\n", name);
++    else printf("No errors detected in compressed data of %s.\n", name);
++  }
++  if (toys.exitval) toys.exitval = bad || FLAG(t) ? 2 : 1;
++  for (j = 1; j<toys.optc; j++) if (!found[j]) {
++    fflush(stdout);
++    fprintf(stderr, "caution: filename not matched:  %s\n", toys.optargs[j]);
++    toys.exitval = 11;
++  }
++}
+diff --git a/toys/pending/diff.c b/toys/pending/diff.c
+index 21bf8dd..d4fabd4 100644
+--- a/toys/pending/diff.c
++++ b/toys/pending/diff.c
+@@ -6,10 +6,10 @@
+  * See https://pubs.opengroup.org/onlinepubs/9699919799/utilities/diff.html
+  * and https://www.cs.dartmouth.edu/~doug/diff.pdf
+  *
+- * Deviations from posix: always does -u
++ * Deviations from posix: no -c, -e or -f
+  * TODO: -I (ignore-matching-lines)
+ 
+-USE_DIFF(NEWTOY(diff, "<2>2(unchanged-line-format):(old-line-format):(no-dereference)(new-line-format):(color)(strip-trailing-cr)B(ignore-blank-lines)d(minimal)b(ignore-space-change)ut(expand-tabs)w(ignore-all-space)i(ignore-case)T(initial-tab)s(report-identical-files)q(brief)a(text)S(starting-file):F(show-function-line):L(label)*N(new-file)r(recursive)U(unified)#<0=3", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)))
++USE_DIFF(NEWTOY(diff, "<2>2(normal)(unchanged-line-format):(old-line-format):(no-dereference)(new-line-format):(color)(strip-trailing-cr)Z(ignore-trailing-space)x(exclude)*B(ignore-blank-lines)d(minimal)b(ignore-space-change)ut(expand-tabs)w(ignore-all-space)i(ignore-case)T(initial-tab)s(report-identical-files)q(brief)a(text)S(starting-file):F(show-function-line):L(label)*N(new-file)r(recursive)U(unified)#<0=3", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)))
+ 
+ config DIFF
+   bool "diff"
+@@ -31,9 +31,11 @@ config DIFF
+     -s	Report when two files are the same
+     -T	Make tabs line up by prefixing a tab when necessary
+     -t	Expand tabs to spaces in output
+-    -u	Unified diff
+-    -U	Output LINES lines of context
++    -u	Unified diff, with 3 lines of context
++    -U	Unified diff, with LINES lines of context
+     -w	Ignore all whitespace
++    -x	Skip files that match when comparing directories
++    -Z	Ignore whitespace at the end of lines
+ 
+     --color     Color output   --strip-trailing-cr   Strip '\r' from input lines
+     --no-dereference Don't follow symbolic links
+@@ -51,7 +53,9 @@ config DIFF
+ GLOBALS(
+   long U;
+   struct arg_list *L;
+-  char *F, *S, *new_line_format, *old_line_format, *unchanged_line_format;
++  char *F, *S;
++  struct arg_list *x;
++  char *new_line_format, *old_line_format, *unchanged_line_format;
+ 
+   int dir_num, size, is_binary, is_symlink, differ, change, len[2], *offset[2];
+   struct stat st[2];
+@@ -186,6 +190,19 @@ static int read_tok(FILE *fp, off_t *off, int tok)
+       }
+     }
+ 
++    // Is there only space up to the end of the line?
++    if (FLAG(Z) && t != EOF && t != '\n' && isspace(t)) {
++      long back = ftell(fp);
++      int c;
++
++      while ((c = fgetc(fp)) != EOF && c != '\n' && isspace(c));
++      if (c != EOF && c != '\n') fseek(fp, back, SEEK_SET);
++      else {
++        if (off) *off += ftell(fp)-back;
++        t = c;
++      }
++    }
++
+     if (off && t != EOF) *off += 1;
+     is_space = isspace(t) || (t == EOF);
+     tok |= (t & (eof + eol)); //set tok eof+eol when t is eof
+@@ -430,7 +447,7 @@ static void print_diff(int a, int b, char c, int *off_set, FILE *fp)
+   char *reset = 0, *fmt = 0;
+ 
+   if (!TT.new_line_format && c!=' ' && FLAG(color)) {
+-    printf("\e[%dm", 31+(c=='+'));
++    printf("\e[%dm", 31+(c=='+' || c=='>'));
+     reset = "\e[0m";
+   }
+ 
+@@ -458,6 +475,7 @@ static void print_diff(int a, int b, char c, int *off_set, FILE *fp)
+     }
+     putchar(c);
+     if (FLAG(T)) putchar('\t');
++    else if (c=='<' || c=='>') putchar(' ');
+     for (j = 0, cl = 0; j <  (off_set[i] - off_set[i - 1]); j++) {
+       cc = fgetc(fp);
+       if (cc == EOF) {
+@@ -474,6 +492,34 @@ static void print_diff(int a, int b, char c, int *off_set, FILE *fp)
+   if (reset) xputsn(reset);
+ }
+ 
++static void print_range(long a, long b)
++{
++  printf("%ld", minof(a, b));
++  if (a<b) printf(",%ld", b);
++}
++
++// The format without -u: "2,3c2", "< old", "---", "> new"
++static void print_plain(struct diff *d, long n)
++{
++  char *reset = FLAG(color) ? "\e[0m" : "";
++
++  for (; n--; d++) {
++    int gone = d->a<=d->b, new = d->c<=d->d;
++
++    if (!gone && !new) continue;
++    if (FLAG(color)) printf("\e[36m");
++    if (gone) print_range(d->a, d->b);
++    else printf("%ld", d->b);
++    putchar(gone ? new ? 'c' : 'd' : 'a');
++    if (new) print_range(d->c, d->d);
++    else printf("%ld", d->d);
++    printf("%s\n", reset);
++    if (gone) print_diff(d->a, d->b, '<', TT.offset[0], TT.file[0].fp);
++    if (gone && new) printf("---\n");
++    if (new) print_diff(d->c, d->d, '>', TT.offset[1], TT.file[1].fp);
++  }
++}
++
+ static char *concat_file_path(char *path, char *default_path)
+ {
+   char *final_path;
+@@ -522,6 +568,11 @@ static int list_dir(struct dirtree *node)
+   int ret = 0;
+ 
+   if (!dirtree_notdotdot(node)) return 0;
++  if (node->parent) {
++    struct arg_list *al;
++
++    for (al = TT.x; al; al = al->next) if (!fnmatch(al->arg, node->name, 0)) return 0;
++  }
+ 
+   if (S_ISDIR(node->st.st_mode) && !node->parent) { //add root dirs.
+     add_to_list(node);
+@@ -675,7 +726,20 @@ static void do_diff(char **files)
+   i = x+1;
+   TT.differ = change; //update status, may change bcoz of -w etc.
+ 
+-  if (!FLAG(q) && change) {
++  if (!FLAG(q) && change && TT.dir_num) {
++    char **ss;
++
++    // Comparing folders, so say which files these are.
++    printf("diff");
++    for (ss = toys.argv+1; *ss; ss++) {
++      if (*ss==toys.optargs[0] || *ss==toys.optargs[1]) continue;
++      printf(strpbrk(*ss, "*?[] \t\"\\$&;|<>()`#~") ? " '%s'" : " %s", *ss);
++    }
++    printf(" %s %s\n", files[0], files[1]);
++  }
++
++  if (!FLAG(q) && change && !TT.new_line_format && !FLAG(u) && !FLAG(U)) print_plain(d, x+1);
++  else if (!FLAG(q) && change) {
+     if (!TT.new_line_format) {
+       if (FLAG(color)) printf("\e[1m");
+       if (FLAG(L)) printf("--- %s\n", llist->arg);
+@@ -705,7 +769,8 @@ static void do_diff(char **files)
+       else ptr1->suff =  ptr1->a-TT.U;
+ calc_ct:
+       if (i > 1) {
+-        if ((ptr2->b + TT.U) >= (ptr2  + 1)->a) {
++        // One hunk when there's nothing between them that isn't context.
++        if (ptr2->b+2*TT.U+1 >= ptr2[1].a) {
+           ptr2++;
+           i--;
+           goto calc_ct;
 diff --git a/toys/pending/expr.c b/toys/pending/expr.c
 index e56a75b..8c043d9 100644
 --- a/toys/pending/expr.c
@@ -1659,10 +3716,439 @@ index 03368a9..d21ef1a 100644
 +  show_line();
    printf("%0*llx\n", 7+FLAG(C), TT.pos);
  }
+diff --git a/toys/pending/tr.c b/toys/pending/tr.c
+index 8e35fc9..0566e6d 100644
+--- a/toys/pending/tr.c
++++ b/toys/pending/tr.c
+@@ -5,7 +5,7 @@
+  * See http://pubs.opengroup.org/onlinepubs/9699919799/utilities/tr.html
+  * TODO: -a (ascii)
+ 
+-USE_TR(NEWTOY(tr, "^<1>2Ccstd[+cC]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_TR(NEWTOY(tr, "^<1>2Ccs(squeeze-repeats)t(truncate-set1)d(delete)[+cC]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config TR
+   bool "tr"
+diff --git a/toys/posix/basename.c b/toys/posix/basename.c
+index b90de88..84ddb0f 100644
+--- a/toys/posix/basename.c
++++ b/toys/posix/basename.c
+@@ -5,7 +5,7 @@
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/basename.html
+ 
+ 
+-USE_BASENAME(NEWTOY(basename, "^<1as:", TOYFLAG_USR|TOYFLAG_BIN))
++USE_BASENAME(NEWTOY(basename, "^<1z(zero)a(multiple)s(suffix):", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config BASENAME
+   bool "basename"
+@@ -42,6 +42,7 @@ void basename_main(void)
+     // Chop off the suffix if provided.
+     base = basename(*arg);
+     if (TT.s && *TT.s && (p = strend(base, TT.s))) *p = 0;
+-    puts(base);
++    fputs(base, stdout);
++    putchar('\n'*!FLAG(z));
+   }
+ }
+diff --git a/toys/posix/cat.c b/toys/posix/cat.c
+index 1226651..e8acb18 100644
+--- a/toys/posix/cat.c
++++ b/toys/posix/cat.c
+@@ -4,19 +4,25 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/cat.html
+ 
+-USE_CAT(NEWTOY(cat, "uvte", TOYFLAG_BIN))
++USE_CAT(NEWTOY(cat, "A(show-all)b(number-nonblank)E(show-ends)en(number)s(squeeze-blank)T(show-tabs)tv(show-nonprinting)u", TOYFLAG_BIN))
+ 
+ config CAT
+   bool "cat"
+   default y
+   help
+-    usage: cat [-etuv] [FILE...]
++    usage: cat [-AbeEnstTuv] [FILE...]
+ 
+     Copy (concatenate) files to stdout.  If no files listed, copy from stdin.
+     Filename "-" is a synonym for stdin.
+ 
+-    -e	Mark each newline with $
+-    -t	Show tabs as ^I
++    -A	Same as -vET
++    -b	Number the lines that aren't empty
++    -e	Same as -vE
++    -E	Mark each newline with $
++    -n	Number the lines
++    -s	Only one empty line in a row
++    -t	Same as -vT
++    -T	Show tabs as ^I
+     -u	Copy one byte at a time (slow)
+     -v	Display nonprinting characters as escape sequences with M-x for
+     	high ascii characters (>127), and ^x for other nonprinting chars
+@@ -26,6 +32,11 @@ config CAT
+ #define FORCE_FLAGS
+ #include "toys.h"
+ 
++GLOBALS(
++  long line;
++  int middle, empty, ends, tabs, v;
++)
++
+ static void do_cat(int fd, char *name)
+ {
+   int i, len, size = FLAG(u) ? 1 : sizeof(toybuf);
+@@ -38,7 +49,13 @@ static void do_cat(int fd, char *name)
+       for (i = 0; i<len; i++) {
+         char c = toybuf[i];
+ 
+-        if (c>126 && FLAG(v)) {
++        if (!TT.middle) {
++          if (c!=10) TT.empty = 0;
++          else if (TT.empty++ && FLAG(s)) continue;
++          if (FLAG(b) ? c!=10 : FLAG(n)) printf("%6ld\t", ++TT.line);
++        }
++        TT.middle = c!=10;
++        if (c>126 && TT.v) {
+           if (c>127) {
+             printf("M-");
+             c -= 128;
+@@ -47,22 +64,32 @@ static void do_cat(int fd, char *name)
+             printf("^?");
+             continue;
+           }
++          if (c<32) {
++            printf("^%c", c+'@');
++            continue;
++          }
+         }
+         if (c<32) {
+           if (c == 10) {
+-            if (FLAG(e)) xputc('$');
+-          } else if (c==9 ? FLAG(t) : FLAG(v)) {
++            if (TT.ends) putchar('$');
++          } else if (c==9 ? TT.tabs : TT.v) {
+             printf("^%c", c+'@');
+             continue;
+           }
+         }
+-        xputc(c);
++        putchar(c);
+       }
++      if (FLAG(u)) fflush(stdout);
+     } else xwrite(1, toybuf, len);
+   }
++  // Output that is on its way has to be ahead of messages about the next file.
++  fflush(stdout);
+ }
+ 
+ void cat_main(void)
+ {
++  TT.ends = FLAG(A) || FLAG(E) || FLAG(e);
++  TT.tabs = FLAG(A) || FLAG(T) || FLAG(t);
++  TT.v = FLAG(A) || FLAG(e) || FLAG(t) || FLAG(v);
+   loopfiles(toys.optargs, do_cat);
+ }
+diff --git a/toys/posix/chmod.c b/toys/posix/chmod.c
+index dc9630e..ed9341f 100644
+--- a/toys/posix/chmod.c
++++ b/toys/posix/chmod.c
+@@ -6,7 +6,7 @@
+  *
+  * Deviations from posix: -cfv
+ 
+-USE_CHMOD(NEWTOY(chmod, "<2?cvfR[-cvf]", TOYFLAG_BIN))
++USE_CHMOD(NEWTOY(chmod, "<2?c(changes)v(verbose)f(silent)R(recursive)[-cvf]", TOYFLAG_BIN))
+ 
+ config CHMOD
+   bool "chmod"
+diff --git a/toys/posix/cmp.c b/toys/posix/cmp.c
+index 2621e25..bb7bb52 100644
+--- a/toys/posix/cmp.c
++++ b/toys/posix/cmp.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/cmp.html
+ 
+-USE_CMP(NEWTOY(cmp, "<1>4ls(silent)(quiet)n#<1[!ls]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)))
++USE_CMP(NEWTOY(cmp, "<1>4l(verbose)s(silent)(quiet)n(bytes)#<1[!ls]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)))
+ 
+ config CMP
+   bool "cmp"
+diff --git a/toys/posix/comm.c b/toys/posix/comm.c
+index 9135924..7ce346d 100644
+--- a/toys/posix/comm.c
++++ b/toys/posix/comm.c
+@@ -5,13 +5,13 @@
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/comm.html
+ 
+ // <# and ># take single digit, so 321 define flags
+-USE_COMM(NEWTOY(comm, "<2>2321", TOYFLAG_USR|TOYFLAG_BIN))
++USE_COMM(NEWTOY(comm, "<2>2(check-order)(nocheck-order)(total)(output-delimiter):z(zero-terminated)321", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config COMM
+   bool "comm"
+   default y
+   help
+-    usage: comm [-123] FILE1 FILE2
++    usage: comm [-123z] [--total] [--output-delimiter STR] FILE1 FILE2
+ 
+     Read FILE1 and FILE2, which should be ordered, and produce three text
+     columns as output: lines only in FILE1; lines only in FILE2; and lines
+@@ -20,23 +20,49 @@ config COMM
+     -1	Suppress the output column of lines unique to FILE1
+     -2	Suppress the output column of lines unique to FILE2
+     -3	Suppress the output column of lines duplicated in FILE1 and FILE2
++    -z	Lines end with NUL, not newline
++    --output-delimiter	STR between the columns, not a tab
++    --total	How many lines there are of each kind, at the end
+ */
+ 
+ #define FOR_comm
+ #include "toys.h"
+ 
++GLOBALS(
++  char *output_delimiter;
++
++  long count[3];
++)
++
++static char *get_line(FILE *fp)
++{
++  char *line = 0;
++  size_t size = 0;
++  ssize_t len = getdelim(&line, &size, '\n'*!FLAG(z), fp);
++
++  if (len<1) {
++    free(line);
++    return 0;
++  }
++  if (line[len-1]=='\n' && !FLAG(z)) line[len-1] = 0;
++
++  return line;
++}
++
+ static void writeline(const char *line, int col)
+ {
++  TT.count[col]++;
+   if (!col && FLAG(1)) return;
+   else if (col == 1) {
+     if (FLAG(2)) return;
+-    if (!FLAG(1)) putchar('\t');
++    if (!FLAG(1)) fputs(TT.output_delimiter, stdout);
+   } else if (col == 2) {
+     if (FLAG(3)) return;
+-    if (!FLAG(1)) putchar('\t');
+-    if (!FLAG(2)) putchar('\t');
++    if (!FLAG(1)) fputs(TT.output_delimiter, stdout);
++    if (!FLAG(2)) fputs(TT.output_delimiter, stdout);
+   }
+-  puts(line);
++  fputs(line, stdout);
++  putchar('\n'*!FLAG(z));
+ }
+ 
+ void comm_main(void)
+@@ -45,12 +71,13 @@ void comm_main(void)
+   char *line[2];
+   int i = 0;
+ 
++  if (!TT.output_delimiter) TT.output_delimiter = "\t";
+   for (i = 0; i<2; i++) {
+     file[i] = strcmp(toys.optargs[i], "-")?xfopen(toys.optargs[i], "r"):stdin;
+-    line[i] = xgetline(file[i]);
++    line[i] = get_line(file[i]);
+   }
+ 
+-  if (toys.optflags == 7) return;
++  if (FLAG(1) && FLAG(2) && FLAG(3) && !FLAG(total)) return;
+ 
+   while (line[0] && line[1]) {
+     int order = strcmp(line[0], line[1]);
+@@ -59,13 +86,13 @@ void comm_main(void)
+       writeline(line[0], 2);
+       for (i = 0; i < 2; i++) {
+         free(line[i]);
+-        line[i] = xgetline(file[i]);
++        line[i] = get_line(file[i]);
+       }
+     } else {
+       i = order>0;
+       writeline(line[i], i);
+       free(line[i]);
+-      line[i] = xgetline(file[i]);
++      line[i] = get_line(file[i]);
+     }
+   }
+ 
+@@ -73,8 +100,11 @@ void comm_main(void)
+   for (i = line[0] ? 0 : 1; line[i];) {
+     writeline(line[i], i);
+     free(line[i]);
+-    line[i] = xgetline(file[i]);
++    line[i] = get_line(file[i]);
+   }
+ 
++  if (FLAG(total)) printf("%ld%s%ld%s%ld%stotal%c", TT.count[0], TT.output_delimiter,
++    TT.count[1], TT.output_delimiter, TT.count[2], TT.output_delimiter, '\n'*!FLAG(z));
++
+   if (CFG_TOYBOX_FREE) fclose(file[0]), fclose(file[1]);
+ }
+diff --git a/toys/posix/cp.c b/toys/posix/cp.c
+index 1f1816e..0fc3112 100644
+--- a/toys/posix/cp.c
++++ b/toys/posix/cp.c
+@@ -6,7 +6,7 @@
+  *
+  * Posix says "cp -Rf dir file" shouldn't delete file, but our -f does.
+  *
+- * Deviations from posix: -adlnrsvF, --preserve... about half the
++ * Deviations from posix: -adlnrsvF, --p(preserve-all)r(recursive)eserve... about half the
+  * functionality in this cp isn't in posix. Posix is stuck in the 1970's.
+  *
+  * TODO: --preserve=links
+@@ -15,9 +15,9 @@
+ // options shared between mv/cp must be in same order (right to left)
+ // for FLAG macros to work out right in shared infrastructure.
+ 
+-USE_CP(NEWTOY(cp, "<1(preserve):;D(parents)RHLPprudaslv(verbose)nF(remove-destination)fit:T[-HLPd][-niu][+Rr]", TOYFLAG_BIN))
+-USE_MV(NEWTOY(mv, "<1x(swap)v(verbose)nF(remove-destination)fit:T[-ni]", TOYFLAG_BIN))
+-USE_INSTALL(NEWTOY(install, "<1cdDp(preserve-timestamps)svt:m:o:g:", TOYFLAG_USR|TOYFLAG_BIN))
++USE_CP(NEWTOY(cp, "<1(preserve):;D(parents)RHL(dereference)P(no-dereference)pr(recursive)u(update)da(archive)s(symbolic-link)l(link)v(verbose)n(no-clobber)F(remove-destination)f(force)i(interactive)t(target-directory):T(no-target-directory)[-HLPd][-niu][+Rr]", TOYFLAG_BIN))
++USE_MV(NEWTOY(mv, "<1u(update)x(swap)v(verbose)n(no-clobber)F(remove-destination)f(force)i(interactive)t(target-directory):T(no-target-directory)[-ni]", TOYFLAG_BIN))
++USE_INSTALL(NEWTOY(install, "<1cd(directory)Dp(preserve-timestamps)s(strip)v(verbose)t(target-directory):m(mode):o(owner):g(group):", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config CP
+   bool "cp"
+@@ -450,6 +450,11 @@ void cp_main(void)
+         }
+         // if -n and dest exists, don't try to rename() or copy
+         if (exists && FLAG(n)) send = 0;
++        if (exists && FLAG(u)) {
++          struct stat old;
++
++          if (!lstat(src, &old) && nanodiff(&st.st_mtim, &old.st_mtim)<=0) send = 0;
++        }
+       }
+       if (send) send = rename(src, TT.destname);
+       if (trail) trail[1] = '/';
+@@ -470,6 +475,7 @@ void cp_main(void)
+ static inline int cp_flag_F(void) { return FLAG_F; }
+ static inline int cp_flag_p(void) { return FLAG_p; }
+ static inline int cp_flag_v(void) { return FLAG_v; }
++static inline int cp_flag_u(void) { return FLAG_u; }
+ static inline int cp_flag_dpr(void) { return FLAG_d|FLAG_p|FLAG_r; }
+ 
+ #define FOR_mv
+@@ -477,7 +483,10 @@ static inline int cp_flag_dpr(void) { return FLAG_d|FLAG_p|FLAG_r; }
+ 
+ void mv_main(void)
+ {
+-  toys.optflags |= cp_flag_dpr();
++  int update = FLAG(u);
++
++  toys.optflags &= ~FLAG_u;
++  toys.optflags |= cp_flag_dpr()|(update ? cp_flag_u() : 0);
+   TT.pflags =~0;
+ 
+   if (FLAG(x)) {
+diff --git a/toys/posix/cut.c b/toys/posix/cut.c
+index 40cc15c..4376b28 100644
+--- a/toys/posix/cut.c
++++ b/toys/posix/cut.c
+@@ -10,13 +10,13 @@
+  *
+  * TODO: -s with -c
+ 
+-USE_CUT(NEWTOY(cut, "b*|c*|f*|F(regex-fields)*|C*|O(output-delimiter):d:sD(allow-duplicates)n[!cbfF]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_CUT(NEWTOY(cut, "(complement)z(zero-terminated)b(bytes)*|c(characters)*|f(fields)*|F(regex-fields)*|C*|O(output-delimiter):d(delimiter):s(only-delimited)D(allow-duplicates)n[!cbfF]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config CUT
+   bool "cut"
+   default y
+   help
+-    usage: cut [-Ds] [-bcCfF LIST] [-dO DELIM] [FILE...]
++    usage: cut [-Dsz] [--complement] [-bcCfF LIST] [-dO DELIM] [FILE...]
+ 
+     Print selected parts of lines from each FILE to standard output.
+ 
+@@ -34,6 +34,8 @@ config CUT
+     -F	Select fields separated by DELIM regex
+     -O	Output separator (default one space for -F, input delim for -f)
+     -s	Skip lines without delimiters
++    -z	Lines end with NUL, not newline
++    --complement	Everything that isn't selected
+ */
+ #define FOR_cut
+ #include "toys.h"
+@@ -56,7 +58,7 @@ static void cut_line(char **pline, long len)
+ 
+   if (!pline) return;
+   line = *pline;
+-  if (len && line[len-1]=='\n') line[--len] = 0;
++  if (len && line[len-1]=='\n'*!FLAG(z)) line[--len] = 0;
+   TT.line++;
+ 
+   // Loop through selections
+@@ -161,7 +163,12 @@ write_line:
+     if (i && TT.O) fputs(TT.O, stdout);
+     fwrite(s, count, 1, stdout);
+   }
+-  xputc('\n');
++  putchar('\n'*!FLAG(z));
++}
++
++static void cut_file(int fd, char *name)
++{
++  do_lines(fd, '\n'*!FLAG(z), cut_line);
+ }
+ 
+ static int compar(unsigned *a, unsigned *b)
+@@ -240,8 +247,31 @@ void cut_main(void)
+       } else if (pairs[from+1] > pairs[to+1]) pairs[to+1] = pairs[from+1];
+     }
+     TT.pairs = (to/2)+1;
++
++    // Select what's between them.
++    if (FLAG(complement)) {
++      unsigned *new = xmalloc((TT.pairs+1)*2*sizeof(unsigned)), next = 1;
++      int i, n = 0;
++
++      for (i = 0; i<TT.pairs; i++) {
++        if (maxof(pairs[2*i], 1)>next) {
++          new[2*n] = next;
++          new[2*n+++1] = pairs[2*i]-1;
++        }
++        if (pairs[2*i+1]==UINT_MAX) break;
++        next = maxof(next, pairs[2*i+1]+1);
++      }
++      if (i==TT.pairs) {
++        new[2*n] = next;
++        new[2*n+++1] = UINT_MAX;
++      }
++      if (n>sizeof(toybuf)/8) error_exit("select limit");
++      memcpy(pairs, new, 2*n*sizeof(unsigned));
++      free(new);
++      TT.pairs = n;
++    }
+   }
+ 
+   // For each argument, loop through lines of file and call cut_line() on each
+-  loopfiles_lines(toys.optargs, cut_line);
++  loopfiles(toys.optargs, cut_file);
+ }
 diff --git a/toys/posix/date.c b/toys/posix/date.c
-index 81e6b7e..31519a8 100644
+index 81e6b7e..d4865cd 100644
 --- a/toys/posix/date.c
 +++ b/toys/posix/date.c
+@@ -7,7 +7,7 @@
+  * Note: setting a 2 year date is 50 years back/forward from today,
+  * not posix's hardwired magic dates.
+ 
+-USE_DATE(NEWTOY(date, ">1d:D:I(iso-8601):;r:s:u(utc)[!dr]", TOYFLAG_BIN))
++USE_DATE(NEWTOY(date, ">1(rfc-3339):R(rfc-email)(rfc-2822)d(date):D:I(iso-8601):;r(reference):s(set):u(utc)[!dr]", TOYFLAG_BIN))
+ 
+ config DATE
+   bool "date"
 @@ -30,6 +30,8 @@ config DATE
      @UNIXTIME[.FRACTION]      seconds since midnight 1970-01-01
      YYYY-MM-DD [hh:mm[:ss]]   ISO 8601
@@ -1672,7 +4158,13 @@ index 81e6b7e..31519a8 100644
  
      All input formats can be followed by fractional seconds, and/or a UTC
      offset such as -0800.
-@@ -65,6 +67,226 @@ GLOBALS(
+@@ -60,11 +62,231 @@ config DATE
+ #include "toys.h"
+ 
+ GLOBALS(
+-  char *s, *r, *I, *D, *d;
++  char *s, *r, *I, *D, *d, *rfc_3339;
+ 
    unsigned nano;
  )
  
@@ -1908,8 +4400,292 @@ index 81e6b7e..31519a8 100644
    if (new_tz) {
      if (old_tz) setenv("TZ", old_tz, 1);
      else unsetenv("TZ");
+@@ -145,6 +367,10 @@ void date_main(void)
+     format_string = xstrdup(iso_formats[i]);
+   }
+ 
++  if (FLAG(R)) format_string = "%a, %d %b %Y %H:%M:%S %z";
++  // puts_time() writes into it
++  if (TT.rfc_3339) format_string = xstrdup(*TT.rfc_3339=='d' ? "%F"
++    : *TT.rfc_3339=='s' ? "%F %T%:z" : "%F %T.%N%:z");
+   if (FLAG(u)) {
+     tz = getenv("TZ");
+     setenv("TZ", "UTC", 1);
+diff --git a/toys/posix/df.c b/toys/posix/df.c
+index a771f4e..cfa8638 100644
+--- a/toys/posix/df.c
++++ b/toys/posix/df.c
+@@ -4,13 +4,13 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/df.html
+ 
+-USE_DF(NEWTOY(df, "HPkhit*a[-HPh]", TOYFLAG_BIN))
++USE_DF(NEWTOY(df, "l(local)T(print-type)H(si)P(portability)kh(human-readable)i(inodes)t(type)*a(all)[-HPh]", TOYFLAG_BIN))
+ 
+ config DF
+   bool "df"
+   default y
+   help
+-    usage: df [-aHhikP] [-t TYPE] [FILE...]
++    usage: df [-aHhiklPT] [-t TYPE] [FILE...]
+ 
+     The "disk free" command shows total/used/available disk space for
+     each filesystem listed on the command line, or all currently mounted
+@@ -22,6 +22,8 @@ config DF
+     -i	Show inodes instead of blocks
+     -k	Sets units back to 1024 bytes (the default without -P)
+     -P	The SUSv3 "Pedantic" option (512 byte blocks)
++    -l	Only local filesystems (they all are)
++    -T	Show the type
+     -t TYPE	Display only filesystems of this type
+ 
+     Pedantic provides a slightly less useful output format dictated by POSIX,
+@@ -34,7 +36,8 @@ config DF
+ GLOBALS(
+   struct arg_list *t;
+ 
+-  int units, width[6];
++  int units, width[6], type_width;
++  char *type;
+ )
+ 
+ static void measure_columns(char *s[])
+@@ -48,7 +51,10 @@ static void print_columns(char **dsuapm)
+ {
+   int i;
+ 
+-  for (i = 0; i<6; i++) printf(!i ? "%-*s" : " %*s", TT.width[i], dsuapm[i]);
++  for (i = 0; i<6; i++) {
++    printf(!i ? "%-*s" : " %*s", TT.width[i], dsuapm[i]);
++    if (!i && FLAG(T)) printf(" %-*s", TT.type_width, TT.type);
++  }
+   xputc('\n');
+ }
+ 
+@@ -71,6 +77,8 @@ static void print_header()
+   }
+ 
+   measure_columns(dsuapm);
++  TT.type = "Type";
++  TT.type_width = maxof(TT.type_width, 4);
+   TT.width[5] = -1;
+   print_columns(dsuapm);
+ }
+@@ -129,6 +137,8 @@ static void show_mt(struct mtab_list *mt, int measuring)
+   }
+   dsuapm[5] = mt->dir;
+ 
++  TT.type = mt->type;
++  if (measuring) TT.type_width = maxof(TT.type_width, strlen(mt->type));
+   if (measuring) measure_columns(dsuapm);
+   else print_columns(dsuapm);
+ 
+diff --git a/toys/posix/du.c b/toys/posix/du.c
+index a51dfc1..4849e61 100644
+--- a/toys/posix/du.c
++++ b/toys/posix/du.c
+@@ -8,13 +8,13 @@
+  * 32 bit du -b maxes out at 4 gigs (instead of 2 terabytes via *512 trick)
+  * because dirtree->extra is a long.
+ 
+-USE_DU(NEWTOY(du, "d#<0=-1hmlcaHkKLsxb[-HL][-kKmh]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_DU(NEWTOY(du, "(exclude)*(si)(apparent-size)S(separate-dirs)0(null)d(max-depth)#<0=-1h(human-readable)ml(count-links)c(total)a(all)HkKL(dereference)s(summarize)x(one-file-system)b(bytes)[-HL][-kKmh]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config DU
+   bool "du"
+   default y
+   help
+-    usage: du [-d N] [-abcHKkLlmsx] [FILE...]
++    usage: du [-d N] [-0abcHKkLlmSsx] [FILE...]
+ 
+     Show disk usage, space consumed by files and directories.
+ 
+@@ -33,7 +33,11 @@ config DU
+     -L	Follow all symlinks
+     -l	Disable hardlink filter
+     -s	Only total size of each argument
++    -S	Folders without the ones in them
+     -x	Don't leave this filesystem
++    -0	End lines with NUL, not newline
++    --apparent-size	Size of the contents, not space used
++    --exclude	Skip files that match
+ */
+ 
+ #define FOR_du
+@@ -41,6 +45,7 @@ config DU
+ 
+ GLOBALS(
+   long d;
++  struct arg_list *exclude;
+ 
+   unsigned long depth, total;
+   dev_t st_dev;
+@@ -59,8 +64,8 @@ static void print(long long size, struct dirtree *node)
+ 
+   if (TT.depth > TT.d) return;
+ 
+-  if (FLAG(h)) {
+-    human_readable(toybuf, size, 0);
++  if (FLAG(h) || FLAG(si)) {
++    human_readable(toybuf, size, HR_1000*FLAG(si));
+     printf("%s", toybuf);
+   } else {
+     int bits = 10;
+@@ -72,7 +77,7 @@ static void print(long long size, struct dirtree *node)
+     else printf("%llu", (size>>bits)+!!(size&((1<<bits)-1)));
+   }
+   if (node) name = dirtree_path(node, NULL);
+-  xprintf("\t%s\n", name);
++  xprintf("\t%s%c", name, '\n'*!FLAG(0));
+   if (node) free(name);
+ }
+ 
+@@ -112,6 +117,16 @@ static int do_du(struct dirtree *node)
+ 
+   if (!node->parent) TT.st_dev = node->st.st_dev;
+   else if (!dirtree_notdotdot(node)) return 0;
++  if (!again && TT.exclude) {
++    struct arg_list *al;
++    char *path = dirtree_path(node, 0);
++    int hit = 0;
++
++    for (al = TT.exclude; al && !hit; al = al->next)
++      hit = !fnmatch(al->arg, node->name, 0) || !fnmatch(al->arg, path, 0);
++    free(path);
++    if (hit) return 0;
++  }
+ 
+   // detect swiching filesystems
+   if (FLAG(x) && TT.st_dev != node->st.st_dev) return 0;
+@@ -137,16 +152,17 @@ static int do_du(struct dirtree *node)
+ 
+   // Modern compilers' optimizers are insane and think signed overflow
+   // behaves differently than unsigned overflow. Sigh. Big hammer.
+-  blocks = FLAG(b) ? node->st.st_size : node->st.st_blocks;
++  blocks = FLAG(b) || FLAG(apparent_size) ? node->st.st_size : node->st.st_blocks;
+   blocks += (unsigned long)node->extra;
+   node->extra = blocks;
+-  if (node->parent)
++  if (node->parent && FLAG(S) && S_ISDIR(node->st.st_mode)) TT.total += blocks;
++  else if (node->parent)
+     node->parent->extra = (unsigned long)node->parent->extra+blocks;
+   else TT.total += node->extra;
+ 
+   if (FLAG(a) || !node->parent || (S_ISDIR(node->st.st_mode) && !FLAG(s))) {
+     blocks = node->extra;
+-    print(FLAG(b) ? blocks : blocks*512LL, node);
++    print(FLAG(b) || FLAG(apparent_size) ? blocks : blocks*512LL, node);
+   }
+ 
+   return 0;
+@@ -159,7 +175,7 @@ void du_main(void)
+   // Loop over command line arguments, recursing through children
+   for (args = toys.optc ? toys.optargs : noargs; *args; args++)
+     dirtree_flagread(*args, DIRTREE_SYMFOLLOW*(FLAG(H)|FLAG(L)), do_du);
+-  if (FLAG(c)) print(FLAG(b) ? TT.total : TT.total*512, 0);
++  if (FLAG(c)) print(FLAG(b) || FLAG(apparent_size) ? TT.total : TT.total*512, 0);
+ 
+   if (CFG_TOYBOX_FREE) seen_inode(TT.inodes, 0);
+ }
+diff --git a/toys/posix/env.c b/toys/posix/env.c
+index 5552f5b..37fb247 100644
+--- a/toys/posix/env.c
++++ b/toys/posix/env.c
+@@ -8,7 +8,7 @@
+  *
+  * Deviations from posix: "-" argument and -0
+ 
+-USE_ENV(NEWTOY(env, "^e:i0u*", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(125)))
++USE_ENV(NEWTOY(env, "^S(split-string)*C(chdir):v(debug)e:i(ignore-environment)0(null)u(unset)*", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(125)))
+ 
+ config ENV
+   bool "env"
+@@ -29,7 +29,8 @@ config ENV
+ 
+ GLOBALS(
+   struct arg_list *u;
+-  char *e;
++  char *e, *C;
++  struct arg_list *S;
+ )
+ 
+ void env_main(void)
+@@ -38,6 +39,19 @@ void env_main(void)
+   struct string_list *sl = 0;
+   struct arg_list *u;
+ 
++  // -S "a b" is a and b
++  for (u = TT.S; u; u = u->next) {
++    char **new = xzalloc((toys.optc+strlen(u->arg)/2+2)*sizeof(char *)), *s;
++    int n = 0;
++
++    for (s = strtok(xstrdup(u->arg), " \t"); s; s = strtok(0, " \t")) new[n++] = s;
++    memcpy(new+n, ev, toys.optc*sizeof(char *));
++    toys.optc += n;
++    ev = new;
++  }
++
++  if (TT.C) xchdir(TT.C);
++
+   // If first nonoption argument is "-" treat it as -i
+   if (*ev && **ev == '-' && !(*ev)[1]) {
+     toys.optflags |= FLAG_i;
+diff --git a/toys/posix/expand.c b/toys/posix/expand.c
+index baa7563..86648c6 100644
+--- a/toys/posix/expand.c
++++ b/toys/posix/expand.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://pubs.opengroup.org/onlinepubs/9699919799/utilities/expand.html
+ 
+-USE_EXPAND(NEWTOY(expand, "t*", TOYFLAG_USR|TOYFLAG_BIN))
++USE_EXPAND(NEWTOY(expand, "i(initial)t(tabs)*", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config EXPAND
+   bool "expand"
+@@ -33,7 +33,7 @@ GLOBALS(
+ 
+ static void do_expand(int fd, char *name)
+ {
+-  int i, len, x=0, stop = 0;
++  int i, len, x=0, stop = 0, text = 0;
+ 
+   for (;;) {
+     len = readall(fd, toybuf, sizeof(toybuf));
+@@ -57,12 +57,17 @@ static void do_expand(int fd, char *name)
+       else if (width == -1) continue;
+       c = toybuf[i];
+ 
++      if (c != '\t' && c != ' ') text = 1;
++      if (c == '\t' && text && FLAG(i)) {
++        putchar(c);
++        continue;
++      }
+       if (c != '\t') {
+         if (EOF == putc(c, stdout)) perror_exit(0);
+ 
+         if (c == '\b' && x) width = -1;
+         if (c == '\n') {
+-          x = stop = 0;
++          x = stop = text = 0;
+           continue;
+         }
+       } else {
+diff --git a/toys/posix/fold.c b/toys/posix/fold.c
+index 35123ea..2797ef3 100644
+--- a/toys/posix/fold.c
++++ b/toys/posix/fold.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://pubs.opengroup.org/onlinepubs/9699919799/utilities/fold.html
+ 
+-USE_FOLD(NEWTOY(fold, "bsw#<1=80", TOYFLAG_USR|TOYFLAG_BIN))
++USE_FOLD(NEWTOY(fold, "b(bytes)s(spaces)w(width)#<1=80", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config FOLD
+   bool "fold"
 diff --git a/toys/posix/grep.c b/toys/posix/grep.c
-index eeaff60..376ff36 100644
+index eeaff60..f6d1a51 100644
 --- a/toys/posix/grep.c
 +++ b/toys/posix/grep.c
 @@ -7,7 +7,7 @@
@@ -1917,7 +4693,7 @@ index eeaff60..376ff36 100644
   * TODO: -i is only ascii case insensitive, not unicode.
  
 -USE_GREP(NEWTOY(grep, "(line-buffered)(color):;(exclude-dir)*S(exclude)*M(include)*ZzEFHIab(byte-offset)h(no-filename)ino(only-matching)rRsvwc(count)L(files-without-match)l(files-with-matches)q(quiet)(silent)e*f*C#B#A#m#x[!wx][!EF]", TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
-+USE_GREP(NEWTOY(grep, "(line-buffered)(color):;(exclude-dir)*S(exclude)*M(include)*ZzEFHIab(byte-offset)h(no-filename)ino(only-matching)rRsvwc(count)L(files-without-match)l(files-with-matches)q(quiet)(silent)e*f*C#B#A#m#xP(perl-regexp)[!EFP]", TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
++USE_GREP(NEWTOY(grep, "(binary-files):(label):(directories):(line-buffered)(color):;(exclude-dir)*T(initial-tab)U(binary)G(basic-regexp)S(exclude)*M(include)*Z(null)z(null-data)E(extended-regexp)F(fixed-strings)H(with-filename)Ia(text)b(byte-offset)h(no-filename)i(ignore-case)n(line-number)o(only-matching)r(recursive)R(dereference-recursive)s(no-messages)v(invert-match)w(word-regexp)c(count)L(files-without-match)l(files-with-matches)q(quiet)(silent)e(regexp)*f(file)*C(context)#B(before-context)#A(after-context)#m(max-count)#x(line-regexp)P(perl-regexp)[!EFP]", TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
  USE_EGREP(OLDTOY(egrep, grep, TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
  USE_FGREP(OLDTOY(fgrep, grep, TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_LINEBUF|TOYFLAG_AUTOCONF))
  
@@ -2022,7 +4798,7 @@ index eeaff60..376ff36 100644
  
    if (FLAG(color)) {
 diff --git a/toys/posix/head.c b/toys/posix/head.c
-index a7f19e9..0292246 100644
+index a7f19e9..af120a4 100644
 --- a/toys/posix/head.c
 +++ b/toys/posix/head.c
 @@ -6,7 +6,7 @@
@@ -2030,7 +4806,7 @@ index a7f19e9..0292246 100644
   * Deviations from posix: -c
  
 -USE_HEAD(NEWTOY(head, "?n(lines)#<0=10c(bytes)#<0qv[-nc]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
-+USE_HEAD(NEWTOY(head, "?n(lines)#=10c(bytes)#qv[-nc]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
++USE_HEAD(NEWTOY(head, "?n(lines)#=10c(bytes)#q(quiet)v(verbose)[-nc]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
  
  config HEAD
    bool "head"
@@ -2117,10 +4893,535 @@ index a7f19e9..0292246 100644
 +    || (!strcmp(*ss, "-n") && ss[1] && !strcmp(ss[1], "-0"))) TT.n = LONG_MAX;
    loopfiles(toys.optargs+!!arg, do_head);
  }
+diff --git a/toys/posix/iconv.c b/toys/posix/iconv.c
+index 1d8f40b..cc8c5ac 100644
+--- a/toys/posix/iconv.c
++++ b/toys/posix/iconv.c
+@@ -6,7 +6,7 @@
+  *
+  * Deviations from posix: no idea how to implement -l
+ 
+-USE_ICONV(NEWTOY(iconv, "cst:f:", TOYFLAG_USR|TOYFLAG_BIN))
++USE_ICONV(NEWTOY(iconv, "cs(silent)t(to-code):f(from-code):", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config ICONV
+   bool "iconv"
+@@ -18,7 +18,8 @@ config ICONV
+ 
+     -c	Omit invalid chars
+     -f	Convert from (default UTF-8)
+-    -t	Convert to   (default UTF-8)
++    -t	Convert to   (default UTF-8). With //TRANSLIT behind it, characters it
++	doesn't have become similar ones, with //IGNORE they are left out.
+ */
+ 
+ #define FOR_iconv
+@@ -28,19 +29,85 @@ config ICONV
+ GLOBALS(
+   char *f, *t;
+ 
+-  void *ic;
++  void *ic, *wide, *back;
++  int translit, ignore;
++  long long pos;
+ )
+ 
++// What to write for characters that the target doesn't have.
++static char *latin = // from U+00A0
++  " \0!\0c\0GBP\0?\0JPY\0|\0S\0\"\0(C)\0a\0<<\0-\0-\0(R)\0?\0?\0+-\0002\0"
++  "3\0'\0u\0?\0.\0,\0001\0o\0>>\0 1/4 \0 1/2 \0 3/4 \0?\0A\0A\0A\0A\0A\0A\0"
++  "AE\0C\0E\0E\0E\0E\0I\0I\0I\0I\0D\0N\0O\0O\0O\0O\0O\0x\0O\0U\0U\0U\0U\0"
++  "Y\0TH\0ss\0a\0a\0a\0a\0a\0a\0ae\0c\0e\0e\0e\0e\0i\0i\0i\0i\0d\0n\0o\0"
++  "o\0o\0o\0o\0:\0o\0u\0u\0u\0u\0y\0th\0y\0A\0a\0A\0a\0A\0a\0C\0c\0C\0c\0"
++  "C\0c\0C\0c\0D\0d\0D\0d\0E\0e\0E\0e\0E\0e\0E\0e\0E\0e\0G\0g\0G\0g\0G\0"
++  "g\0G\0g\0H\0h\0H\0h\0I\0i\0I\0i\0I\0i\0I\0i\0I\0i\0IJ\0ij\0J\0j\0K\0"
++  "k\0q\0L\0l\0L\0l\0L\0l\0L.\0l.\0L\0l\0N\0n\0N\0n\0N\0n\0'n\0N\0n\0O\0"
++  "o\0O\0o\0O\0o\0OE\0oe\0R\0r\0R\0r\0R\0r\0S\0s\0S\0s\0S\0s\0S\0s\0T\0"
++  "t\0T\0t\0T\0t\0U\0u\0U\0u\0U\0u\0U\0u\0U\0u\0U\0u\0W\0w\0Y\0y\0Y\0Z\0"
++  "z\0Z\0z\0Z\0z\0s\0";
++static struct { unsigned c; char *s; } others[] = {
++  {0x2010, "-"}, {0x2011, "-"}, {0x2012, "-"}, {0x2013, "-"},
++  {0x2014, "-"}, {0x2015, "-"}, {0x2018, "'"}, {0x2019, "'"},
++  {0x201a, ","}, {0x201b, "'"}, {0x201c, "\""}, {0x201d, "\""},
++  {0x201e, ",,"}, {0x2022, "o"}, {0x2026, "..."}, {0x202f, " "},
++  {0x2032, "'"}, {0x2033, "\""}, {0x2039, "<"}, {0x203a, ">"},
++  {0x20ac, "EUR"}, {0x20b9, "INR"}, {0x2122, "(TM)"}, {0x2190, "<-"},
++  {0x2192, "->"}, {0x2212, "-"}, {0x221e, "inf"}, {0x2248, "~"},
++  {0x2260, "!="}, {0x2264, "<="}, {0x2265, ">="}, {0xfb01, "fi"},
++  {0xfb02, "fl"}, {0xfeff, ""}
++};
++
++// Convert one character. Returns its length, 0 when it isn't complete, or -1.
++static int one_char(char *in, size_t len, char **out, size_t *outlen)
++{
++  char *from, *to, *s;
++  unsigned c;
++  size_t i, n, left;
++
++  for (i = 1; ; i++) {
++    if (i>len) return 0;
++    from = in;
++    n = i;
++    to = (void *)&c;
++    left = 4;
++    iconv(TT.wide, 0, 0, 0, 0);
++    if (!iconv(TT.wide, &from, &n, &to, &left) && !left) break;
++    if (i>7 || (errno!=EINVAL && left)) return -1;
++  }
++
++  from = in;
++  n = i;
++  to = *out;
++  left = *outlen;
++  if (!iconv(TT.ic, &from, &n, &to, &left)) {
++    *out = to;
++    *outlen = left;
++    return i;
++  }
++  if (TT.ignore) return i;
++  if (!TT.translit) return -1;
++  s = "?";
++  if (c>=0xa0 && c<0x180) for (s = latin, c -= 0xa0; c; c--) s += strlen(s)+1;
++  else for (n = 0; n<ARRAY_LEN(others); n++) if (others[n].c==c) s = others[n].s;
++  n = strlen(s);
++  iconv(TT.back, &s, &n, out, outlen);
++
++  return i;
++}
++
+ static void do_iconv(int fd, char *name)
+ {
+   char *outstart = toybuf+2048;
+   size_t outlen, inlen = 0;
+-  int readlen = 1;
++  int readlen = 1, n;
+ 
++  TT.pos = 0;
+   for (;;) {
+     char *in = toybuf, *out = outstart;
+ 
+-    if (readlen && 0>(readlen = read(fd, in+inlen, 2048-inlen))) {
++    if (readlen && 0>(readlen = read(fd, in+inlen, 512-inlen))) {
+       perror_msg("read '%s'", name);
+       return;
+     }
+@@ -48,16 +115,29 @@ static void do_iconv(int fd, char *name)
+     if (!inlen) break;
+ 
+     outlen = 2048;
+-    iconv(TT.ic, &in, &inlen, &out, &outlen);
+-    if (in == toybuf) {
+-      // Skip first byte of illegal sequence to avoid endless loops
+-      if (FLAG(c)) in++;
+-      else {
+-        *(out++) = *(in++);
+-        toys.exitval = 1;
++    // Without a loss, or else one by one from the start.
++    if (iconv(TT.ic, &in, &inlen, &out, &outlen)>0) {
++      inlen += in-toybuf;
++      in = toybuf;
++      out = outstart;
++      outlen = 2048;
++      while (inlen) {
++        if (!(n = one_char(in, inlen, &out, &outlen)) && readlen) break;
++        if (n<1) {
++          if (!TT.ignore) {
++            xwrite(1, outstart, out-outstart);
++            error_exit(n ? "cannot convert, or not valid %s, at position %lld"
++              : "incomplete %s character at the end, position %lld", TT.f,
++              TT.pos+(in-toybuf));
++          }
++          toys.exitval = 1;
++          n = 1;
++        }
++        in += n;
++        inlen -= n;
+       }
+-      inlen--;
+     }
++    TT.pos += in-toybuf;
+     if (out != outstart) xwrite(1, outstart, out-outstart);
+     memmove(toybuf, in, inlen);
+   }
+@@ -65,11 +145,21 @@ static void do_iconv(int fd, char *name)
+ 
+ void iconv_main(void)
+ {
++  char *s;
++
+   if (!TT.t) TT.t = "UTF-8";
+   if (!TT.f) TT.f = "UTF-8";
++  TT.ignore = !!FLAG(c);
++  if ((s = strstr(TT.t = xstrdup(TT.t), "//"))) {
++    if (!strncasecmp(s, "//translit", 10)) TT.translit = 1;
++    else if (!strncasecmp(s, "//ignore", 8)) TT.ignore = 1;
++    *s = 0;
++  }
++  if ((s = strstr(TT.f = xstrdup(TT.f), "//"))) *s = 0;
+ 
+-  if ((iconv_t)-1 == (TT.ic = iconv_open(TT.t, TT.f)))
+-    perror_exit("%s/%s", TT.t, TT.f);
++  if ((iconv_t)-1 == (TT.ic = iconv_open(TT.t, TT.f))
++    || (iconv_t)-1 == (TT.back = iconv_open(TT.t, "UTF-8"))
++    || (iconv_t)-1 == (TT.wide = iconv_open("UTF-32LE", TT.f)))
++      perror_exit("%s/%s", TT.t, TT.f);
+   loopfiles(toys.optargs, do_iconv);
+-  if (CFG_TOYBOX_FREE) iconv_close(TT.ic);
+ }
+diff --git a/toys/posix/id.c b/toys/posix/id.c
+index f311920..f882930 100644
+--- a/toys/posix/id.c
++++ b/toys/posix/id.c
+@@ -6,7 +6,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/id.html
+ 
+-USE_ID(NEWTOY(id, ">1"SKIP_TOYBOX_LSM_NONE("Z")"nGgru[!"SKIP_TOYBOX_LSM_NONE("Z")"Ggu]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_MOREHELP(!CFG_TOYBOX_LSM_NONE)))
++USE_ID(NEWTOY(id, ">1"SKIP_TOYBOX_LSM_NONE("Z")"n(name)G(groups)g(group)r(real)u(user)[!"SKIP_TOYBOX_LSM_NONE("Z")"Ggu]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_MOREHELP(!CFG_TOYBOX_LSM_NONE)))
+ USE_GROUPS(NEWTOY(groups, NULL, TOYFLAG_USR|TOYFLAG_BIN))
+ USE_LOGNAME(NEWTOY(logname, ">0", TOYFLAG_USR|TOYFLAG_BIN))
+ USE_WHOAMI(OLDTOY(whoami, logname, TOYFLAG_USR|TOYFLAG_BIN))
+diff --git a/toys/posix/ln.c b/toys/posix/ln.c
+index d60ad18..81b681b 100644
+--- a/toys/posix/ln.c
++++ b/toys/posix/ln.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/ln.html
+ 
+-USE_LN(NEWTOY(ln, "<1rt:Tvnfs", TOYFLAG_BIN))
++USE_LN(NEWTOY(ln, "<1L(logical)P(physical)r(relative)t(target-directory):T(no-target-directory)v(verbose)n(no-dereference)f(force)s(symbolic)", TOYFLAG_BIN))
+ 
+ config LN
+   bool "ln"
+diff --git a/toys/posix/ls.c b/toys/posix/ls.c
+index 7a8dfd2..bff8b98 100644
+--- a/toys/posix/ls.c
++++ b/toys/posix/ls.c
+@@ -13,7 +13,7 @@
+  * Deviations from gnu: -N switches off -q (no --show-control-chars)
+  *   No --quoting-style=shell-escape, mostly because no short or long opt for it
+ 
+-USE_LS(NEWTOY(ls, "(sort):(color):;(full-time)(show-control-chars)\377(block-size)#=1024<1\241(group-directories-first)\376ZgoACFHLNRSUXabcdfhikl@mnpqrstuw#=80<0x1[-Cxm1][-Cxml][-Cxmo][-Cxmg][-cu][-ftS][-HL][-Nqb][-k\377]", TOYFLAG_BIN))
++USE_LS(NEWTOY(ls, "(time-style):(hide)*(sort):(color):;(full-time)(show-control-chars)\377(block-size)#=1024<1\241(group-directories-first)\376I(ignore)*B(ignore-backups)G(no-group)vQ(quote-name)Z(context)goA(almost-all)CF(classify)H(dereference-command-line)L(dereference)N(literal)R(recursive)SUXa(all)b(escape)cd(directory)fh(human-readable)i(inode)k(kibibytes)l@mn(numeric-uid-gid)p(indicator-style)q(hide-control-chars)r(reverse)s(size)tuw(width)#=80<0x1[-Cxm1][-Cxml][-Cxmo][-Cxmg][-cu][-ftS][-HL][-Nqb][-k\377]", TOYFLAG_BIN))
+ 
+ config LS
+   bool "ls"
+@@ -31,20 +31,23 @@ config LS
+     -L  follow symlinks                -N  no escaping, even on tty
+     -p  put '/' after dir names        -q  unprintable chars as '?'
+     -R  recursively list in subdirs    -s  storage used (units of --block-size)
+-    -Z  security context
++    -Z  security context               -B  no files that end in ~
++    -I PATTERN  not these (--hide: unless -a or -A)
+ 
+     output formats:
+     -1  list one file per line         -C  columns (sorted vertically)
+     -g  like -l but no owner           -h  human readable sizes
++    -G  long without group column
+     -k  reset --block-size to default  -l  long (show full details)
+     -m  comma separated                -ll long with nanoseconds (--full-time)
+     -n  long with numeric uid/gid      -o  long without group column
+     -r  reverse order                  -w  set column width
+-    -x  columns (horizontal sort)
++    -x  columns (horizontal sort)      -Q  names in quotes
++    --time-style  full-iso, long-iso, iso or +FORMAT (as date)
+ 
+     sort by:  (also --sort=longname,longname... ends with alphabetical)
+     -c  ctime      -r  reverse    -S  size     -t  time    -u  atime    -U  none
+-    -X  extension  -!  dirfirst   -~  nocase
++    -X  extension  -!  dirfirst   -~  nocase   -v  version numbers
+ 
+     --block-size N	block size for -s (default 1024, -k resets to 1024)
+     --color  =always (default)  =auto (when stdout is tty) =never
+@@ -56,14 +59,19 @@ config LS
+ 
+ #define FOR_ls
+ #include "toys.h"
++#include "lib/versions.h"
+ 
+ // test sst output (suid/sticky in ls flaglist)
+ 
+ // ls -lR starts .: then ./subdir:
+ 
+ GLOBALS(
+-  long w, l, block_size;
++  long w, l;
++  struct arg_list *I;
++  long block_size;
+   char *color, *sort;
++  struct arg_list *hide;
++  char *time_style;
+ 
+   struct dirtree *files, *singledir;
+   unsigned screen_width;
+@@ -142,7 +150,7 @@ static void entrylen(struct dirtree *dt, unsigned *len)
+   struct stat *st = &(dt->st);
+   char tmp[64];
+ 
+-  *len = strwidth(dt->name);
++  *len = strwidth(dt->name)+2*FLAG(Q);
+   if (endtype(st)) ++*len;
+   if (FLAG(m)) ++*len;
+ 
+@@ -190,6 +198,10 @@ static int do_compare(struct dirtree *a, struct dirtree *b, long long flags)
+     if (S_ISDIR(a->st.st_mode)!=S_ISDIR(b->st.st_mode))
+       return S_ISDIR(a->st.st_mode) ? -1 : 1;
+ 
++  if (flags&FLAG_v) {
++    if ((ret = compare_versions(a->name, b->name))) return ret;
++  }
++
+   // -X is a form of alphabetical sort, without -~ do case sensitive comparison
+   s1 = 0;
+   if (flags&FLAG_X) {
+@@ -238,6 +250,7 @@ static int compare(void *a, void *b)
+     else if (comma_start(&ss, "nocase")) ll = FLAG_X7E;
+     else if (comma_start(&ss, "extension")) ll = FLAG_X;
+     else if (comma_start(&ss, "dirfirst")) ll = FLAG_X21;
++    else if (comma_start(&ss, "version")) ll = FLAG_v;
+     else error_exit("bad --sort %s", ss);
+ 
+     if (!ret) ret = do_compare(dta, dtb, ll);
+@@ -282,6 +295,18 @@ static int filter(struct dirtree *new)
+     if (CFG_TOYBOX_LSM_NONE || !new->extra) new->extra = (long)xstrdup("?");
+   }
+ 
++  // Names that are asked for on the command line are shown always.
++  if (new->parent && new->parent->parent) {
++    struct arg_list *al;
++    int len = strlen(new->name);
++
++    if (FLAG(B) && len>1 && new->name[len-1]=='~') return 0;
++    for (al = TT.I; al; al = al->next)
++      if (!fnmatch(al->arg, new->name, FNM_PERIOD)) return 0;
++    if (!FLAG(a) && !FLAG(A)) for (al = TT.hide; al; al = al->next)
++      if (!fnmatch(al->arg, new->name, FNM_PERIOD)) return 0;
++  }
++
+   if (FLAG(u)) new->st.st_mtime = new->st.st_atime;
+   if (FLAG(c)) new->st.st_mtime = new->st.st_ctime;
+   new->st.st_blocks >>= 1; // Use 1KiB blocks rather than 512B blocks.
+@@ -527,14 +552,19 @@ static void listfiles(int dirfd, struct dirtree *indir)
+ 
+       // print time, always in --time-style=long-iso
+       tm = localtime(&(st->st_mtime));
+-      strftime(tmp, sizeof(tmp), " %F %H:%M", tm);
++      if (TT.time_style && *TT.time_style=='+') {
++        *tmp = ' ';
++        if (!strftime(tmp+1, sizeof(tmp)-1, TT.time_style+1, tm)) tmp[1] = 0;
++      } else if (TT.time_style && !strcmp(TT.time_style, "iso"))
++        strftime(tmp, sizeof(tmp), " %m-%d %H:%M", tm);
++      else strftime(tmp, sizeof(tmp), " %F %H:%M", tm);
+       if (TT.l>1) {
+         char *s = tmp+strlen(tmp);
+ 
+         s += sprintf(s, ":%02d.%09d ", tm->tm_sec, (int)st->st_mtim.tv_nsec);
+         strftime(s, sizeof(tmp)-(s-tmp), "%z", tm);
+       }
+-      zprint(zap, "s ", 17+(TT.l>1)*13, (unsigned long)tmp);
++      zprint(zap, "s ", TT.time_style ? strlen(tmp) : 17+(TT.l>1)*13, (unsigned long)tmp);
+     }
+ 
+     if (FLAG(color)) {
+@@ -543,7 +573,9 @@ static void listfiles(int dirfd, struct dirtree *indir)
+     }
+ 
+     ss = dt->name;
++    if (FLAG(Q)) putchar('"');
+     crunch_str(&ss, INT_MAX, stdout, TT.escmore, crunch_qb);
++    if (FLAG(Q)) putchar('"');
+     if (color) printf("\e[0m");
+ 
+     if ((FLAG(l)||FLAG(o)||FLAG(n)||FLAG(g)) && S_ISLNK(mode)) {
+@@ -585,6 +617,8 @@ void ls_main(void)
+   char **s, *noargs[] = {".", 0};
+   struct dirtree *dt;
+ 
++  if (FLAG(G) && FLAG(l)) toys.optflags |= FLAG_o;
++  if (TT.time_style && !strcmp(TT.time_style, "full-iso")) toys.optflags |= FLAG_full_time;
+   if (FLAG(full_time)) {
+     toys.optflags |= FLAG_l;
+     TT.l = 2;
+diff --git a/toys/posix/mkdir.c b/toys/posix/mkdir.c
+index c883a93..a57bd5c 100644
+--- a/toys/posix/mkdir.c
++++ b/toys/posix/mkdir.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/mkdir.html
+ 
+-USE_MKDIR(NEWTOY(mkdir, "<1"SKIP_TOYBOX_LSM_NONE("Z:")"vp(parent)(parents)m:", TOYFLAG_BIN|TOYFLAG_UMASK|TOYFLAG_MOREHELP(!CFG_TOYBOX_LSM_NONE)))
++USE_MKDIR(NEWTOY(mkdir, "<1"SKIP_TOYBOX_LSM_NONE("Z:")"v(verbose)p(parent)(parents)m(mode):", TOYFLAG_BIN|TOYFLAG_UMASK|TOYFLAG_MOREHELP(!CFG_TOYBOX_LSM_NONE)))
+ 
+ config MKDIR
+   bool "mkdir"
+diff --git a/toys/posix/nl.c b/toys/posix/nl.c
+index af95d94..85f5295 100644
+--- a/toys/posix/nl.c
++++ b/toys/posix/nl.c
+@@ -7,7 +7,7 @@
+  * Deviations from posix: only one logical page (no -ip), no sections (-dfh),
+  * add -E, support multiple FILE, -n output is long not int.
+ 
+-USE_NL(NEWTOY(nl, "v#=1l#w#<0=6b:n:s:E", TOYFLAG_USR|TOYFLAG_BIN))
++USE_NL(NEWTOY(nl, "i(line-increment)#=1p(no-renumber)h(header-numbering):f(footer-numbering):d(section-delimiter):v(starting-line-number)#=1l(join-blank-lines)#w(number-width)#<0=6b(body-numbering):n(number-format):s(number-separator):E", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config NL
+   bool "nl"
+@@ -32,6 +32,8 @@ config NL
+ GLOBALS(
+   char *s, *n, *b;
+   long w, l, v;
++  char *d, *f, *h;
++  long i;
+ 
+   // Count of consecutive blank lines for -l has to persist between files
+   long lcount, slen;
+@@ -50,7 +52,8 @@ static void do_nl(char **pline, long len)
+     if (*line == '\n') match = TT.l && ++TT.lcount >= TT.l;
+   if (match) {
+     TT.lcount = 0;
+-    printf(toybuf, TT.w, TT.v++, TT.s);
++    printf(toybuf, TT.w, TT.v, TT.s);
++    TT.v += TT.i;
+   } else printf("%*c", (int)(TT.w+TT.slen), ' ');
+   xprintf("%s", line);
+ }
+diff --git a/toys/posix/od.c b/toys/posix/od.c
+index b4f77fd..1496844 100644
+--- a/toys/posix/od.c
++++ b/toys/posix/od.c
+@@ -5,7 +5,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/od.html
+ 
+-USE_OD(NEWTOY(od, "j#vw#<1=16N#xsodcbA:t*", TOYFLAG_USR|TOYFLAG_BIN))
++USE_OD(NEWTOY(od, "afilj(skip-bytes)#v(output-duplicates)w(width)#<1=16N(read-bytes)#xsodcbA(address-radix):t(format)*", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config OD
+   bool "od"
+@@ -274,10 +274,14 @@ void od_main(void)
+   // Collect -t entries
+ 
+   for (arg = TT.t; arg; arg = arg->next) append_base(arg->arg);
++  if (FLAG(a)) append_base("a");
+   if (FLAG(b)) append_base("o1");
+   if (FLAG(c)) append_base("c");
+   if (FLAG(d)) append_base("u2");
+   if (FLAG(o)) append_base("o2");
++  if (FLAG(f)) append_base("fF");
++  if (FLAG(i)) append_base("d4");
++  if (FLAG(l)) append_base("d8");
+   if (FLAG(s)) append_base("d2");
+   if (FLAG(x)) append_base("x2");
+   if (!TT.types) append_base("o2");
+diff --git a/toys/posix/paste.c b/toys/posix/paste.c
+index e685c50..011e90e 100644
+--- a/toys/posix/paste.c
++++ b/toys/posix/paste.c
+@@ -6,17 +6,18 @@
+  *
+  * Deviations from posix: the FILE argument isn't mandatory, none == '-'
+ 
+-USE_PASTE(NEWTOY(paste, "d:s", TOYFLAG_USR|TOYFLAG_BIN))
++USE_PASTE(NEWTOY(paste, "z(zero-terminated)d(delimiters):s(serial)", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config PASTE
+   bool "paste"
+   default y
+   help
+-    usage: paste [-s] [-d DELIMITERS] [FILE...]
++    usage: paste [-sz] [-d DELIMITERS] [FILE...]
+ 
+     Merge corresponding lines from each input file.
+ 
+     -d	List of delimiter characters to separate fields with (default is \t)
++    -z	Lines end with NUL, not newline
+     -s	Sequential mode: turn each input file into one line of output
+ */
+ 
+@@ -44,7 +45,7 @@ static void paste_files(void)
+     dpos = TT.d;
+ 
+     for (i = any = dcount = dlen = 0; seq || i<TT.files; i++) {
+-      size_t blen;
++      size_t blen = 0;
+       unsigned wc;
+       FILE *ff = seq ? *fps : fps[i];
+ 
+@@ -52,7 +53,7 @@ static void paste_files(void)
+ 
+       buf = 0;
+       len = 0;
+-      if (!ff || 0>=(len = getline(&buf, &blen, ff))) {
++      if (!ff || 0>=(len = getdelim(&buf, &blen, '\n'*!FLAG(z), ff))) {
+         if (ff && ff!=stdin) fclose(ff);
+         if (seq) return;
+         fps[i] = 0;
+@@ -97,13 +98,13 @@ static void paste_files(void)
+       }
+ 
+       if (0<len) {
+-        fwrite(buf, len-(buf[len-1]=='\n'), 1, stdout);
++        fwrite(buf, len-(buf[len-1]=='\n'*!FLAG(z)), 1, stdout);
+         free(buf);
+       }
+     }
+ 
+     // Only need a newline if we output something
+-    if (any) xputc('\n');
++    if (any) putchar('\n'*!FLAG(z));
+     else break;
+   }
+ }
+@@ -116,7 +117,7 @@ static void do_paste(int fd, char *name)
+   if (TT.files >= sizeof(toybuf)/sizeof(FILE *)) perror_exit("tilt");
+   if (FLAG(s)) {
+     paste_files();
+-    xputc('\n');
++    putchar('\n'*!FLAG(z));
+     TT.files = 0;
+   }
+ }
+diff --git a/toys/posix/rm.c b/toys/posix/rm.c
+index 27a461f..ab33c7c 100644
+--- a/toys/posix/rm.c
++++ b/toys/posix/rm.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://pubs.opengroup.org/onlinepubs/9699919799/utilities/rm.html
+ 
+-USE_RM(NEWTOY(rm, "f(force)iRrv[-fi]", TOYFLAG_BIN))
++USE_RM(NEWTOY(rm, "(one-file-system)(preserve-root)(no-preserve-root)d(dir)If(force)i(interactive)R(recursive)rv(verbose)[-fi]", TOYFLAG_BIN))
+ 
+ config RM
+   bool "rm"
+@@ -32,7 +32,10 @@ static int do_rm(struct dirtree *try)
+ 
+   // Intentionally fail non-recursive attempts to remove even an empty dir
+   // (via wrong flags to unlinkat) because POSIX says to.
+-  if (dir && !FLAG(r) && !FLAG(R)) goto skip;
++  if (dir && !FLAG(r) && !FLAG(R)) {
++    if (FLAG(d)) using = AT_REMOVEDIR;
++    goto skip;
++  }
+ 
+   // This is either the posix section 2(b) prompt or the section 3 prompt.
+   if (!FLAG(f)
 diff --git a/toys/posix/sed.c b/toys/posix/sed.c
-index 0858849..9a8ba1c 100644
+index 0858849..0239489 100644
 --- a/toys/posix/sed.c
 +++ b/toys/posix/sed.c
+@@ -22,7 +22,7 @@
+  * print, l escapes \n
+  * Added --tarxform mode to support tar --xform
+ 
+-USE_SED(NEWTOY(sed, "(help)(version)(tarxform)e*f*i:;nErz(null-data)s[+Er]", TOYFLAG_BIN|TOYFLAG_AUTOCONF))
++USE_SED(NEWTOY(sed, "(debug)(posix)(sandbox)(follow-symlinks)(help)(version)(tarxform)b(binary)u(unbuffered)l(line-length)#e(expression)*f*i(in-place):;n(quiet)(silent)E(regexp-extended)rz(null-data)s(separate)[+Er]", TOYFLAG_BIN|TOYFLAG_AUTOCONF))
+ 
+ config SED
+   bool "sed"
 @@ -102,7 +102,9 @@ config SED
        s/S/R/F    Search for regex S replace match with R using flags F. Delimiter
                   is anything but \n or \, escape with \ to use in S or R. Printf
@@ -2132,7 +5433,15 @@ index 0858849..9a8ba1c 100644
                   line appends next line of SCRIPT. The flags in F are:
                   [0-9]    A number N, substitute only Nth match
                   g        Global, substitute all matches
-@@ -220,6 +222,25 @@ static void *get_regex(void *command, int offset)
+@@ -127,6 +129,7 @@ config SED
+ GLOBALS(
+   char *i;
+   struct arg_list *f, *e;
++  long l;
+ 
+   // processed pattern list
+   struct double_list *pattern;
+@@ -220,6 +223,25 @@ static void *get_regex(void *command, int offset)
    return TT.lastregex = offset+(char *)command;
  }
  
@@ -2158,7 +5467,7 @@ index 0858849..9a8ba1c 100644
  // Apply pattern to line from input file
  static void sed_line(char **pline, long plen)
  {
-@@ -469,7 +490,7 @@ static void sed_line(char **pline, long plen)
+@@ -469,7 +491,7 @@ static void sed_line(char **pline, long plen)
        regmatch_t *match = (void *)toybuf;
        regex_t *reg = get_regex(command, command->arg1);
        int mflags = 0, count = 0, l2used = 0, zmatch = 1, l2l = len, l2old = 0,
@@ -2167,7 +5476,7 @@ index 0858849..9a8ba1c 100644
  
        // Skip suppressed --tarxform types
        if (TT.xftype && (command->sflags & (SFLAG_R<<stridx("rsh", TT.xftype))));
-@@ -509,12 +530,12 @@ static void sed_line(char **pline, long plen)
+@@ -509,12 +531,12 @@ static void sed_line(char **pline, long plen)
  
          // newlen = strlen(new) but with \1 and & and printf escapes
          for (off = newlen = 0; new[off]; off++) {
@@ -2183,7 +5492,7 @@ index 0858849..9a8ba1c 100644
              continue;
            }
            newlen += match[cc].rm_eo-match[cc].rm_so;
-@@ -535,9 +556,19 @@ static void sed_line(char **pline, long plen)
+@@ -535,9 +557,19 @@ static void sed_line(char **pline, long plen)
          }
  
          // copy in new replacement text
@@ -2203,7 +5512,7 @@ index 0858849..9a8ba1c 100644
            if (new[off] == '\\') {
              cc = new[++off] - '0';
              if (cc<0 || cc>9) {
-@@ -558,6 +589,7 @@ static void sed_line(char **pline, long plen)
+@@ -558,6 +590,7 @@ static void sed_line(char **pline, long plen)
              mlen += ll;
            }
          }
@@ -2211,7 +5520,7 @@ index 0858849..9a8ba1c 100644
          l2used += newlen;
          rline += match[0].rm_eo;
  
-@@ -697,7 +729,8 @@ static void do_sed_file(int fd, char *name)
+@@ -697,7 +730,8 @@ static void do_sed_file(int fd, char *name)
  // returns processed copy of string (0 if error), *pstr advances to next
  // unused char. if delim (or *delim) is 0 uses/saves starting char as delimiter
  // if regxex, ignore delimiter in [ranges]
@@ -2221,7 +5530,7 @@ index 0858849..9a8ba1c 100644
  {
    char *to, *from, mode = 0, d;
  
-@@ -743,6 +776,7 @@ static char *unescape_delimited_string(char **pstr, char *delim)
+@@ -743,6 +777,7 @@ static char *unescape_delimited_string(char **pstr, char *delim)
        else {
          char c = unescape(from[1]);
  
@@ -2229,7 +5538,7 @@ index 0858849..9a8ba1c 100644
          if (c) {
            *(to++) = c;
            from+=2;
-@@ -834,7 +868,7 @@ static void parse_pattern(char **pline, long len)
+@@ -834,7 +869,7 @@ static void parse_pattern(char **pline, long len)
        } else if (*line == '/' || *line == '\\') {
          char *s = line;
  
@@ -2238,7 +5547,7 @@ index 0858849..9a8ba1c 100644
          if (!*s) command->rmatch[i] = 0;
          else {
            xregcomp((void *)reg, s, REG_EXTENDED*FLAG(r));
-@@ -879,7 +913,7 @@ static void parse_pattern(char **pline, long len)
+@@ -879,7 +914,7 @@ static void parse_pattern(char **pline, long len)
  
        // get pattern (just record, we parse it later)
        command->arg2 = reg - (char *)command;
@@ -2247,7 +5556,7 @@ index 0858849..9a8ba1c 100644
          goto error;
  
        reg += sizeof(regex_t);
-@@ -986,13 +1020,13 @@ writenow:
+@@ -986,13 +1021,13 @@ writenow:
        char *s, delim = 0;
        int len;
  
@@ -2263,8 +5572,473 @@ index 0858849..9a8ba1c 100644
        if (len != strlen(s)) goto error;
        reg = extend_string((void *)&command, s, reg-(char*)command, len);
        free(s);
+diff --git a/toys/posix/sort.c b/toys/posix/sort.c
+index 55c843c..055391f 100644
+--- a/toys/posix/sort.c
++++ b/toys/posix/sort.c
+@@ -7,13 +7,13 @@
+  * Deviations from POSIX: Lots.
+  * We invented -x
+ 
+-USE_SORT(NEWTOY(sort, USE_TOYBOX_FLOAT("g")"S:T:m" "o:k*t:" "xVbMCcszdfirun", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_MOREHELP(CFG_TOYBOX_FLOAT)))
++USE_SORT(NEWTOY(sort, "(sort):(parallel):"USE_TOYBOX_FLOAT("g(general-numeric-sort)")"S(buffer-size):T(temporary-directory):m(merge)" "o(output):k(key)*t(field-separator):" "h(human-numeric-sort)R(random-sort)xV(version-sort)b(ignore-leading-blanks)M(month-sort)Cc(check)s(stable)z(zero-terminated)d(dictionary-order)f(ignore-case)i(ignore-nonprinting)r(reverse)u(unique)n(numeric-sort)", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_ARGFAIL(2)|TOYFLAG_MOREHELP(CFG_TOYBOX_FLOAT)))
+ 
+ config SORT
+   bool "sort"
+   default y
+   help
+-    usage: sort [-bCcdf!giMnrsuxVz] [FILE...] [-k#[,#[x]] [-t X]] [-o FILE]
++    usage: sort [-bCcdf!ghiMnRrsuxVz] [FILE...] [-k#[,#[x]] [-t X]] [-o FILE]
+ 
+     Sort all lines of text from input files (or stdin) to stdout.
+ 
+@@ -23,11 +23,13 @@ config SORT
+     -d	Dictionary order (use alphanumeric and whitespace chars only)
+     -f	Force uppercase (case insensitive sort)
+     !-g	General numeric sort (double precision with nan and inf)
++    -h	Numbers with units (2K, 1.5M, 1G)
+     -i	Ignore nonprinting characters
+     -k	Sort by KEY (see below)
+     -M	Month sort (jan, feb, etc)
+     -n	Numeric order (instead of alphabetical)
+     -o	Output to FILE instead of stdout
++    -R	Random order, with the same lines together
+     -r	Reverse
+     -s	Skip fallback sort (only sort with keys)
+     -t	Use a key separator other than whitespace
+@@ -47,15 +49,17 @@ config SORT
+ 
+ #define FOR_sort
+ #include "toys.h"
++#include "lib/versions.h"
+ 
+ GLOBALS(
+   char *t;
+   struct arg_list *k;
+-  char *o, *T, S;
++  char *o, *T, *S, *parallel, *sort;
+ 
+   void *key_list;
+   unsigned linecount;
+   char **lines, *name;
++  unsigned seed;
+ )
+ 
+ // The sort types are n, g, and M.
+@@ -167,6 +171,71 @@ static struct sort_key *add_key(void)
+   return *pkey = xzalloc(sizeof(struct sort_key));
+ }
+ 
++// Compare decimal numbers of any length, without rounding.
++static int compare_numbers(char *x, char *y)
++{
++  char *s[2] = {x, y}, *frac[2];
++  int i, neg[2], len[2], zero[2], order = 0;
++
++  for (i = 0; i<2; i++) {
++    while (isspace(*s[i])) s[i]++;
++    if ((neg[i] = *s[i]=='-')) s[i]++;
++    while (*s[i]=='0') s[i]++;
++    len[i] = strspn(s[i], "0123456789");
++    frac[i] = s[i]+len[i];
++    if (*frac[i]=='.') frac[i]++;
++    else frac[i] = "";
++    zero[i] = !len[i] && !isdigit(frac[i][strspn(frac[i], "0")]);
++    if (zero[i]) neg[i] = 0;
++  }
++  if (zero[0] && zero[1]) return 0;
++  if (neg[0]!=neg[1]) return neg[0] ? -1 : 1;
++  if (len[0]!=len[1]) order = len[0]<len[1] ? -1 : 1;
++  else if (!(order = memcmp(s[0], s[1], len[0]))) {
++    for (x = frac[0], y = frac[1]; !order; x++, y++) {
++      if (!isdigit(*x) && !isdigit(*y)) break;
++      order = (isdigit(*x) ? *x : '0')-(isdigit(*y) ? *y : '0');
++      // Not behind the end of the one that is shorter.
++      if (!isdigit(*x)) x--;
++      if (!isdigit(*y)) y--;
++    }
++  }
++
++  return neg[0] ? -order : order;
++}
++
++// How big the unit behind a number is, negative for negative numbers.
++static int unit_order(char *s)
++{
++  char *units = "KMGTPEZYRQ", *u;
++  int neg, some = 0;
++
++  while (isspace(*s)) s++;
++  if ((neg = *s=='-')) s++;
++  for (; isdigit(*s) || *s=='.'; s++) if (*s>'0') some = 1;
++  if (!some || !*s || !(u = strchr(units, *s=='k' ? 'K' : *s))) return 0;
++
++  return neg ? -(u-units+1) : u-units+1;
++}
++
++static unsigned random_order(char *s)
++{
++  unsigned hash = TT.seed;
++
++  while (*s) hash = (hash^*s++)*16777619;
++  hash ^= hash>>15;
++  hash *= 0x85ebca6b;
++
++  return hash^hash>>13;
++}
++
++static int compare_folded(char *x, char *y)
++{
++  while (*x && toupper(*x)==toupper(*y)) x++, y++;
++
++  return toupper(*x)-toupper(*y);
++}
++
+ // Perform actual comparison
+ static int compare_values(int flags, char *x, char *y)
+ {
+@@ -207,33 +276,19 @@ static int compare_values(int flags, char *x, char *y)
+     else return dx==thyme.tm_mon ? 0 : dx-thyme.tm_mon;
+ 
+   } else if (flags & FLAG_x) return strtol(x, NULL, 16)-strtol(y, NULL, 16);
+-  else if (flags & FLAG_V) {
+-    while (*x && *y) {
+-      while (*x && *x == *y) x++, y++;
+-      if (isdigit(*x) && isdigit(*y)) {
+-        long long xx = strtoll(x, &x, 10), yy = strtoll(y, &y, 10);
+-
+-        if (xx<yy) return -1;
+-        if (xx>yy) return 1;
+-      } else {
+-        char xx = *x ? *x : x[-1], yy = *y ? *y : y[-1];
+-
+-        // -rc/-pre hack so abc-123 > abc-123-rc1 (other way already - < 0-9)
+-        if (xx != yy) {
+-          if (xx<yy && !strstart(&y, "-rc") && !strstart(&y, "-pre")) return -1;
+-          else return 1;
+-        }
+-      }
+-    }
+-    return *x ? !!*y : -1;
+-  // This is actually an integer sort with decimals sorted by string fallback.
+-  } else if (flags & FLAG_n) {
+-    long long dx = atoll(x), dy = atoll(y);
++  else if (flags & FLAG_V) return compare_versions(x, y);
++  else if (flags & FLAG_h) {
++    int dx = unit_order(x), dy = unit_order(y);
+ 
+-    return dx<dy ? -1 : dx>dy;
++    return dx==dy ? compare_numbers(x, y) : dx-dy;
++  } else if (flags & FLAG_n) return compare_numbers(x, y);
++  else if (flags & FLAG_R) {
++    unsigned dx = random_order(x), dy = random_order(y);
++
++    return dx==dy ? strcmp(x, y) : dx<dy ? -1 : 1;
+ 
+   // Ascii sort
+-  } else return ((flags&FLAG_f) ? strcasecmp : strcmp)(x, y);
++  } else return (flags&FLAG_f) ? compare_folded(x, y) : strcmp(x, y);
+ }
+ 
+ // Callback from qsort(): Iterate through key_list and perform comparisons.
+@@ -271,6 +326,20 @@ static int compare_keys(const void *xarg, const void *yarg)
+   return retval * ((flags&FLAG_r) ? -1 : 1);
+ }
+ 
++// Lines that compare the same stay in order, which qsort() doesn't promise.
++static void merge_sort(char **lines, char **temp, unsigned len)
++{
++  unsigned half = len/2, i, j, k;
++
++  if (len<2) return;
++  merge_sort(lines, temp, half);
++  merge_sort(lines+half, temp, len-half);
++  if (compare_keys(lines+half-1, lines+half)<=0) return;
++  memcpy(temp, lines, half*sizeof(char *));
++  for (i = k = 0, j = half; i<half; )
++    lines[k++] = j<len && compare_keys(temp+i, lines+j)>0 ? lines[j++] : temp[i++];
++}
++
+ // Read each line from file, appending to a big array.
+ static void sort_lines(char **pline, long len)
+ {
+@@ -286,7 +355,7 @@ static void sort_lines(char **pline, long len)
+     if (TT.lines && compare_keys((void *)&TT.lines, &line)>-FLAG(u)) {
+       toys.exitval = 1;
+       if (FLAG(C)) xexit();
+-      error_exit("%s: Check line %u", TT.name, TT.linecount+1);
++      error_exit("%s:%u: disorder: %s", TT.name, TT.linecount+1, line);
+     }
+     free(TT.lines);
+     TT.lines = (void *)line;
+@@ -310,6 +379,15 @@ void sort_main(void)
+   int idx, jdx, fd = 1;
+ 
+   if (FLAG(u)) toys.optflags |= FLAG_s;
++  if (TT.sort) {
++    char *names[] = {"numeric", "general-numeric", "human-numeric", "month", "version", "random"};
++    int bits[] = {FLAG_n, CFG_TOYBOX_FLOAT ? FLAG_g : 0, FLAG_h, FLAG_M, FLAG_V, FLAG_R};
++
++    for (idx = 0; idx<ARRAY_LEN(names); idx++) if (!strcmp(TT.sort, names[idx])) break;
++    if (idx==ARRAY_LEN(names)) error_exit("unknown --sort '%s'", TT.sort);
++    toys.optflags |= bits[idx];
++  }
++  xgetrandom(&TT.seed, sizeof(TT.seed));
+ 
+   // Parse -k sort keys.
+   if (TT.k) {
+@@ -317,8 +395,9 @@ void sort_main(void)
+ 
+     for (arg = TT.k; arg; arg = arg->next) {
+       struct sort_key *key = add_key();
+-      char *temp, *temp2, *optlist;
+-      int flag;
++      char *temp, *temp2, *letters = "nrfidMbVxRhg";
++      int flag, bits[] = {FLAG_n, FLAG_r, FLAG_f, FLAG_i, FLAG_d, FLAG_M, FLAG_b,
++        FLAG_V, FLAG_x, FLAG_R, FLAG_h, CFG_TOYBOX_FLOAT ? FLAG_g : 0};
+ 
+       idx = 0;
+       temp = arg->arg;
+@@ -336,14 +415,9 @@ void sort_main(void)
+             break;
+           }
+ 
+-          // Which flag is this?
+-          optlist = toys.which->options;
+-          temp2 = strchr(optlist, *temp);
+-          flag = 1<<(optlist-temp2+strlen(optlist)-1);
+-
+-          // Was it a flag that can apply to a key?
+-          if (!temp2 || flag>FLAG_x || (flag&(FLAG_u|FLAG_c|FLAG_s|FLAG_z)))
+-            error_exit("Unknown key option.");
++          // Which flag is this, and can it apply to a key?
++          if (!(temp2 = strchr(letters, *temp)) || !(flag = bits[temp2-letters]))
++            error_exit("Unknown key option '%c' in '%s'", *temp, arg->arg);
+ 
+           // b after , means strip _trailing_ space, not leading.
+           if (idx && flag==FLAG_b) flag = FLAG_bb;
+@@ -367,7 +441,12 @@ void sort_main(void)
+   if (FLAG(C)||FLAG(c)) goto exit_now;
+ 
+   // Perform the actual sort
+-  qsort(TT.lines, TT.linecount, sizeof(char *), compare_keys);
++  {
++    char **temp = xmalloc((TT.linecount/2+1)*sizeof(char *));
++
++    merge_sort(TT.lines, temp, TT.linecount);
++    free(temp);
++  }
+ 
+   // handle unique (-u)
+   if (FLAG(u)) {
+diff --git a/toys/posix/split.c b/toys/posix/split.c
+index 293343b..8e8cd52 100644
+--- a/toys/posix/split.c
++++ b/toys/posix/split.c
+@@ -8,21 +8,24 @@
+  * - should splitting an empty file produce an empty outfile? (Went with "no".)
+  * - permissions on output file
+ 
+-USE_SPLIT(NEWTOY(split, ">2a#<1=2>9b#<1l#<1n#<1[!bl][!bn][!ln]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_SPLIT(NEWTOY(split, ">2(additional-suffix):(verbose)e(elide-empty-files)x(hex-suffixes)d(numeric-suffixes)a(suffix-length)#<1=2>9b(bytes)#<1l(lines)#<1n(number)#<1[!bl][!bn][!ln]", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config SPLIT
+   bool "split"
+   default y
+   help
+-    usage: split [-a SUFFIX_LEN] [-b BYTES] [-l LINES] [-n PARTS] [INPUT [OUTPUT]]
++    usage: split [-dx] [--additional-suffix STR] [-a SUFFIX_LEN] [-b BYTES] [-l LINES] [-n PARTS] [INPUT [OUTPUT]]
+ 
+     Copy INPUT (or stdin) data to a series of OUTPUT (or "x") files with
+     alphabetically increasing suffix (aa, ab, ac... az, ba, bb...).
+ 
+     -a	Suffix length (default 2)
+     -b	BYTES/file (10, 10k, 10m, 10g...)
++    -d	Numbers for suffixes (00, 01...), not letters
+     -l	LINES/file (default 1000)
+     -n	PARTS many equal length files
++    -x	Hexadecimal numbers for suffixes
++    --additional-suffix	Put STR behind the suffix (.csv)
+ */
+ 
+ #define FOR_split
+@@ -30,6 +33,7 @@ config SPLIT
+ 
+ GLOBALS(
+   long n, l, b, a;
++  char *additional_suffix;
+ 
+   char *outfile;
+ )
+@@ -37,7 +41,7 @@ GLOBALS(
+ static void do_split(int infd, char *in)
+ {
+   unsigned long bytesleft, linesleft, filenum, len, pos;
+-  int outfd = -1;
++  int outfd = -1, base = FLAG(d) ? 10 : FLAG(x) ? 16 : 26;
+   struct stat st;
+ 
+   // posix doesn't cover permissions on output file, so copy input (or 0777)
+@@ -58,14 +62,16 @@ static void do_split(int infd, char *in)
+ 
+     // Start new output file?
+     if ((TT.b && !bytesleft) || (TT.l && !linesleft)) {
+-      char *s = TT.outfile + strlen(TT.outfile);
++      char *s = TT.outfile+strlen(TT.outfile)
++        -(TT.additional_suffix ? strlen(TT.additional_suffix) : 0);
+ 
+       j = filenum++;
+       for (i = 0; i<TT.a; i++) {
+-        *(--s) = 'a'+(j%26);
+-        j /= 26;
++        *(--s) = (base==26 ? "abcdefghijklmnopqrstuvwxyz" : "0123456789abcdef")[j%base];
++        j /= base;
+       }
+-      if (j) error_exit("bad suffix");
++      if (j) error_exit("more files than suffixes, use -a %ld", TT.a+1);
++      if (FLAG(verbose)) printf("creating file '%s'\n", TT.outfile);
+       bytesleft = TT.b + ((filenum == TT.n) ? st.st_size%TT.n : 0);
+       linesleft = TT.l;
+       xclose(outfd);
+@@ -101,8 +107,8 @@ void split_main(void)
+   if (!TT.b && !TT.l && !TT.n) TT.l = 1000;
+ 
+   // Allocate template for output filenames
+-  TT.outfile = xmprintf("%s%*c", (toys.optc == 2) ? toys.optargs[1] : "x",
+-    (int)TT.a, ' ');
++  TT.outfile = xmprintf("%s%*c%s", (toys.optc == 2) ? toys.optargs[1] : "x",
++    (int)TT.a, ' ', TT.additional_suffix ? : "");
+ 
+   // We only ever use one input, but this handles '-' or no input for us.
+   loopfiles(toys.optargs, do_split);
+diff --git a/toys/posix/tail.c b/toys/posix/tail.c
+index 494e151..d46b87f 100644
+--- a/toys/posix/tail.c
++++ b/toys/posix/tail.c
+@@ -6,7 +6,7 @@
+  *
+  * Deviations from posix: -f waits for pipe/fifo on stdin (nonblock?).
+ 
+-USE_TAIL(NEWTOY(tail, "?fFs:c(bytes)-n(lines)-[-cn][-fF]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
++USE_TAIL(NEWTOY(tail, "?f(follow)Fs(sleep-interval):c(bytes)-n(lines)-[-cn][-fF]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_LINEBUF))
+ 
+ config TAIL
+   bool "tail"
+diff --git a/toys/posix/tar.c b/toys/posix/tar.c
+index 17bf9d9..db5f5b6 100644
+--- a/toys/posix/tar.c
++++ b/toys/posix/tar.c
+@@ -20,7 +20,7 @@
+  * No --no-null because the args infrastructure isn't ready.
+  * Until args.c learns about no- toggles, --no-thingy always wins over --thingy
+ 
+-USE_TAR(NEWTOY(tar, "&(one-file-system)(no-ignore-case)(ignore-case)(no-anchored)(anchored)(no-wildcards)(wildcards)(no-wildcards-match-slash)(wildcards-match-slash)(show-transformed-names)(selinux)(restrict)(full-time)(no-recursion)(null)(numeric-owner)(no-same-permissions)(overwrite)(exclude)*(sort);:(mode):(mtime):(group):(owner):(to-command):~(strip-components)(strip)#~(transform)(xform)*Z(zstd)o(no-same-owner)p(same-permissions)k(keep-old)c(create)|h(dereference)x(extract)|t(list)|v(verbose)J(xz)j(bzip2)z(gzip)S(sparse)O(to-stdout)P(absolute-names)m(touch)X(exclude-from)*T(files-from)*I(use-compress-program):C(directory):f(file):as[!txc][!jzJa]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_UMASK))
++USE_TAR(NEWTOY(tar, "&(one-file-system)(no-ignore-case)(ignore-case)(no-anchored)(anchored)(no-wildcards)(wildcards)(no-wildcards-match-slash)(wildcards-match-slash)(show-transformed-names)(selinux)(restrict)(full-time)(no-recursion)(null)(numeric-owner)(no-same-permissions)(overwrite)(exclude)*(sort);:(mode):(mtime):(group):(owner):(to-command):~(strip-components)(strip)#~(transform)(xform)*Z(compress)(zstd)o(no-same-owner)p(preserve-permissions)(same-permissions)k(keep-old-files)(keep-old)c(create)|h(dereference)x(extract)|t(list)|v(verbose)J(xz)j(bzip2)z(gzip)S(sparse)O(to-stdout)P(absolute-names)m(touch)X(exclude-from)*T(files-from)*I(use-compress-program):C(directory):f(file):a(auto-compress)s(preserve-order)[!txc][!jzJa]", TOYFLAG_USR|TOYFLAG_BIN|TOYFLAG_UMASK))
+ 
+ config TAR
+   bool "tar"
+diff --git a/toys/posix/tee.c b/toys/posix/tee.c
+index 88f7361..a5a372d 100644
+--- a/toys/posix/tee.c
++++ b/toys/posix/tee.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/tee.html
+ 
+-USE_TEE(NEWTOY(tee, "ia", TOYFLAG_USR|TOYFLAG_BIN))
++USE_TEE(NEWTOY(tee, "(output-error);:pi(ignore-interrupts)a(append)", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config TEE
+   bool "tee"
+diff --git a/toys/posix/touch.c b/toys/posix/touch.c
+index 0196b30..a44a416 100644
+--- a/toys/posix/touch.c
++++ b/toys/posix/touch.c
+@@ -7,7 +7,7 @@
+  * -f is ignored for BSD/macOS compatibility. busybox/coreutils also support
+  * this, but only coreutils documents it in --help output.
+ 
+-USE_TOUCH(NEWTOY(touch, "<1acd:fmr:t:h[!dtr]", TOYFLAG_BIN))
++USE_TOUCH(NEWTOY(touch, "<1ac(no-create)d(date):fmr(reference):t:h(no-dereference)[!dtr]", TOYFLAG_BIN))
+ 
+ config TOUCH
+   bool "touch"
+diff --git a/toys/posix/uname.c b/toys/posix/uname.c
+index dfa5762..11bb109 100644
+--- a/toys/posix/uname.c
++++ b/toys/posix/uname.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/uname.html
+ 
+-USE_UNAME(NEWTOY(uname, "paomvrns", TOYFLAG_BIN))
++USE_UNAME(NEWTOY(uname, "p(processor)a(all)o(operating-system)m(machine)v(kernel-version)r(kernel-release)n(nodename)s(kernel-name)", TOYFLAG_BIN))
+ USE_ARCH(NEWTOY(arch, 0, TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config ARCH
+diff --git a/toys/posix/uniq.c b/toys/posix/uniq.c
+index 3091af7..61a8172 100644
+--- a/toys/posix/uniq.c
++++ b/toys/posix/uniq.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/uniq.html
+ 
+-USE_UNIQ(NEWTOY(uniq, "f#s#w#zicdu", TOYFLAG_USR|TOYFLAG_BIN))
++USE_UNIQ(NEWTOY(uniq, "(group)D(all-repeated)f(skip-fields)#s(skip-chars)#w(check-chars)#z(zero-terminated)i(ignore-case)c(count)d(repeated)u(unique)", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config UNIQ
+   bool "uniq"
+@@ -50,6 +50,7 @@ static char *skip(char *str)
+ 
+ static void print_line(FILE *f, char *line)
+ {
++  if (FLAG(D) || FLAG(group)) return;
+   if (TT.repeats ? FLAG(u) : FLAG(d)) return;
+   if (FLAG(c)) fprintf(f, "%7lu ", TT.repeats + 1);
+   fputs(line, f);
+@@ -87,11 +88,25 @@ void uniq_main(void)
+       diff = !FLAG(i) ? strcmp(t1, t2) : strcasecmp(t1, t2);
+     else diff = !FLAG(i) ? strncmp(t1, t2, TT.w) : strncasecmp(t1, t2, TT.w);
+ 
++    if (FLAG(group)) {
++      if (!TT.repeats++) fputs(prevline, outfile);
++      if (diff) fputc(eol, outfile);
++      fputs(thisline, outfile);
++      if (FLAG(z)) fputc(0, outfile);
++    }
++    if (FLAG(D) && !diff) {
++      if (!TT.repeats) {
++        fputs(prevline, outfile);
++        if (FLAG(z)) fputc(0, outfile);
++      }
++      fputs(thisline, outfile);
++      if (FLAG(z)) fputc(0, outfile);
++    }
+     if (!diff) TT.repeats++;
+     else {
+       print_line(outfile, prevline);
+ 
+-      TT.repeats = 0;
++      TT.repeats = FLAG(group);
+ 
+       tmpline = prevline;
+       prevline = thisline;
+diff --git a/toys/posix/wc.c b/toys/posix/wc.c
+index 1762d87..023ee34 100644
+--- a/toys/posix/wc.c
++++ b/toys/posix/wc.c
+@@ -4,7 +4,7 @@
+  *
+  * See http://opengroup.org/onlinepubs/9699919799/utilities/wc.html
+ 
+-USE_WC(NEWTOY(wc, "Lcmwl", TOYFLAG_USR|TOYFLAG_BIN))
++USE_WC(NEWTOY(wc, "L(max-line-length)c(bytes)m(chars)w(words)l(lines)", TOYFLAG_USR|TOYFLAG_BIN))
+ 
+ config WC
+   bool "wc"
 diff --git a/toys/posix/xargs.c b/toys/posix/xargs.c
-index ac8aa5b..78bec9d 100644
+index ac8aa5b..4ebc632 100644
 --- a/toys/posix/xargs.c
 +++ b/toys/posix/xargs.c
 @@ -5,17 +5,14 @@
@@ -2276,7 +6050,7 @@ index ac8aa5b..78bec9d 100644
 - * TODO: -x	Exit if can't fit everything in one command
  
 -USE_XARGS(NEWTOY(xargs, "^(process-slot-var):a:E:P#<0(null)=1optr(no-run-if-empty)n#<1(max-args)s#0[!0E]", TOYFLAG_USR|TOYFLAG_BIN))
-+USE_XARGS(NEWTOY(xargs, "^(process-slot-var):a(arg-file):E:P(max-procs)#<0=1opt(verbose)r(no-run-if-empty)n(max-args)#<1s(max-chars)#L(max-lines)#<1I(replace):d(delimiter):x(exit)0(null)[!0E][!0d][-InL]", TOYFLAG_USR|TOYFLAG_BIN))
++USE_XARGS(NEWTOY(xargs, "^(process-slot-var):a(arg-file):E:P(max-procs)#<0=1o(open-tty)p(interactive)t(verbose)r(no-run-if-empty)n(max-args)#<1s(max-chars)#L(max-lines)#<1I(replace):d(delimiter):x(exit)0(null)[!0E][!0d][-InL]", TOYFLAG_USR|TOYFLAG_BIN))
  
  config XARGS
    bool "xargs"
