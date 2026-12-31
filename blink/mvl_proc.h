@@ -59,6 +59,14 @@ int MvlPollFd(struct Fd *fd, struct pollfd *pfd);
 // ---- memory ---------------------------------------------------------------
 // A forked process shares the pages neither side can write to. These count the
 // users of such a page beyond the first.
+
+// The emulator can't handle being out of memory itself, so what's left goes to
+// it. A program's requests fail first, then its pages, then its page tables.
+#define MVL_KEEP_MAPS (64 << 20)
+#define MVL_KEEP_PAGES (32 << 20)
+#define MVL_KEEP_TABLES (16 << 20)
+// Are there `bytes` left, and `keep` more?
+bool MvlMemoryFor(u64 bytes, size_t keep);
 // Is there memory for one more program that takes `bytes`? Some is kept back
 // for those that run already, because one that runs out dies on the spot, and
 // may take the whole command along.

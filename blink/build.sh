@@ -64,6 +64,10 @@ fi
 # native.patch: runs a program's WebAssembly copy, if it has one, in the place of
 # the x86 one. See mvl_native.h.
 #
+# out-of-memory.patch: a program that asks for more than there is gets told so,
+# while the emulator still has memory for itself. And the heap of a program never
+# grows over what mmap() gave it, which made big programs lose data.
+#
 # patches/series lists them in order. regen-patch.sh writes them.
 echo "[2/6] Applying patches..."
 cd "$SRC_DIR"

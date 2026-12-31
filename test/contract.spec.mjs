@@ -139,6 +139,7 @@ try {
   // per-run capture artifacts (/tmp/out-*, .stdout.*) are excluded.
   await page.evaluate(() => window.vm.run("echo tmp-data > $WORKDIR/keep.txt", undefined, "sessA"));
   await page.evaluate(() => window.vm.writeFile("/workspace/persist.txt", "survives-reboot"));
+  await page.evaluate(() => window.vm.execute("mkdir -p /tmp/k/empty; cd /tmp/k; printf '#!/bin/sh\necho ran\n' > go; chmod 750 go; ln -s go link; echo > old; touch -d 2020-01-02T03:04:05 old"));
   // Force a save (fs_dirty debounce would also do it, but drive it directly).
   await page.evaluate(async () => {
     // trigger a save by calling the internal path via a fresh write + wait for debounce
@@ -172,6 +173,8 @@ try {
   check("snapshot restores files across reboot", afterReboot === "survives-reboot", JSON.stringify(afterReboot));
   const tmpAfterReboot = await page.evaluate(() => window.vm.readFile("/tmp/session_sessA/keep.txt").catch(() => "<missing>"));
   check("snapshot restores /tmp session files across reboot", tmpAfterReboot.trim() === "tmp-data", JSON.stringify(tmpAfterReboot));
+  const kept = await page.evaluate(() => window.vm.execute("cd /tmp/k; ./link; readlink link; ls -d empty; stat -c %a go; date -r old +%F"));
+  check("... with links, empty folders, permissions and dates", kept === "ran\ngo\nempty\n750\n2020-01-02", JSON.stringify(kept));
   const sessCwdAfterReboot = await page.evaluate(() => window.vm.run("pwd", undefined, "sessA"));
   check("session cwd survives reboot via /tmp snapshot", sessCwdAfterReboot.output === "/etc", JSON.stringify(sessCwdAfterReboot.output));
 

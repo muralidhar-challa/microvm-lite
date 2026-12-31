@@ -306,17 +306,27 @@ bool MvlPageDrop(u64 page) {
 #define MVL_MAX_PROCESSES 500
 
 size_t EmFreePages(void);  // memorymalloc.c
+void EmReleasePages(void);
 
-bool MvlRoomFor(size_t bytes) {
+bool MvlMemoryFor(u64 bytes, size_t keep) {
 #if defined(MVL_NATIVE_DEBUG)
   return true;
 #else
-  size_t left = emscripten_get_heap_max() - (size_t)sbrk(0);
-  bytes += MVL_SPARE_MEMORY;
+  u64 left = emscripten_get_heap_max() - (size_t)sbrk(0);
+  bytes += keep;
   // What was freed counts too, but adding that up takes a while.
-  return left > bytes ||
-         left + EmFreePages() * 4096 + mallinfo().fordblks > bytes;
+  return left > bytes || (left += (u64)EmFreePages() * 4096) > bytes ||
+         left + (size_t)mallinfo().fordblks > bytes;
 #endif
+}
+
+bool MvlRoomFor(size_t bytes) {
+#if !defined(MVL_NATIVE_DEBUG)
+  // A new program needs memory that isn't pages too, and after a big one all
+  // there is may be free pages.
+  if (EmFreePages() * 4096 > MVL_SPARE_MEMORY) EmReleasePages();
+#endif
+  return MvlMemoryFor(bytes, MVL_SPARE_MEMORY);
 }
 
 bool MvlProcMayStart(struct Machine *m) {

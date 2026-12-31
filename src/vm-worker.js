@@ -613,16 +613,17 @@ async function doExecute(cmd, session, timeoutMs) {
 // so "state" is the working filesystem, not CPU/RAM. This is smaller and more
 // portable than a v86 machine image; the main-thread gzip+IDB+etag+TTL layer
 // (vm-host.js) is backend-agnostic and stores whatever ArrayBuffer we hand it.
-function walk(dir, out) {
+function walk(dir, visit) {
   var entries;
   try { entries = FS.readdir(dir); } catch (e) { return; }
   entries.forEach(function (name) {
     if (name === "." || name === "..") return;
     var path = dir === "/" ? "/" + name : dir + "/" + name;
-    var st;
-    try { st = FS.stat(path); } catch (e) { return; }
-    if (FS.isDir(st.mode)) walk(path, out);
-    else if (FS.isFile(st.mode)) { try { out[path] = FS.readFile(path); } catch (e) {} }
+    try {
+      var st = FS.lstat(path);
+      visit(path, st);
+      if (FS.isDir(st.mode)) walk(path, visit);
+    } catch (e) {}
   });
 }
 
@@ -637,31 +638,50 @@ function unb64(str) {
   return out;
 }
 
-function makeSnapshot() {
-  var files = {};
-  walk(HOME, files);
+// `all` keeps what commands printed too, for a restart between two commands: the
+// next one may well read it.
+function makeSnapshot(all) {
+  var manifest = { version: 1, home: HOME, files: {}, dirs: [], links: {}, modes: {}, times: {} };
+  var skip = all ? /^\/tmp\/(\.stdout\.|\.stderr\.|\.run-)/ : /^\/tmp\/(\.stdout\.|\.stderr\.|out-|pid-|\.run-)/;
+  var visit = function (path, st) {
+    if (skip.test(path)) return;
+    if (FS.isLink(st.mode)) { manifest.links[path] = FS.readlink(path); return; }
+    if (FS.isDir(st.mode)) manifest.dirs.push(path);
+    else if (FS.isFile(st.mode)) manifest.files[path] = b64(FS.readFile(path));
+    else return;
+    manifest.modes[path] = st.mode & 4095;
+    manifest.times[path] = +st.mtime;
+  };
+  walk(HOME, visit);
   // /tmp persists too: session workdirs (/tmp/session_*), session state
   // (.sess_*), and query result files survive a page refresh or a
   // crash-restart instead of being recreated from scratch every boot.
   // resetToFresh() remains the deliberate clean-slate path. Per-run
   // transient capture artifacts are excluded — they're regenerated every
   // command and would grow the snapshot without bound.
-  walk("/tmp", files);
-  Object.keys(files).forEach(function (p) {
-    if (/^\/tmp\/(\.stdout\.|\.stderr\.|out-|pid-|\.run-)/.test(p)) delete files[p];
-  });
-  var manifest = { version: 1, home: HOME, files: {} };
-  Object.keys(files).forEach(function (p) { manifest.files[p] = b64(files[p]); });
+  walk("/tmp", visit);
   return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
 }
 
 function restoreSnapshot(buf) {
   var manifest = JSON.parse(new TextDecoder().decode(new Uint8Array(buf)));
   if (!manifest || !manifest.files) return;
+  // Snapshots from before these were kept have files only.
+  var links = manifest.links || {}, modes = manifest.modes || {}, times = manifest.times || {};
+  (manifest.dirs || []).forEach(mkdirpDeep);
   Object.keys(manifest.files).forEach(function (p) {
-    var dir = p.slice(0, p.lastIndexOf("/")) || "/";
-    dir.split("/").reduce(function (acc, seg) { if (!seg) return acc; var d = acc + "/" + seg; try { FS.mkdir(d); } catch (e) {} return d; }, "");
+    mkdirpDeep(p.slice(0, p.lastIndexOf("/")) || "/");
     try { FS.writeFile(p, unb64(manifest.files[p])); } catch (e) {}
+  });
+  Object.keys(links).forEach(function (p) {
+    mkdirpDeep(p.slice(0, p.lastIndexOf("/")) || "/");
+    try { FS.unlink(p); } catch (e) {}
+    try { FS.symlink(links[p], p); } catch (e) {}
+  });
+  // Last, since writing to a folder changes its time, and a file or a folder
+  // may not be writable.
+  Object.keys(modes).reverse().forEach(function (p) {
+    try { FS.utime(p, times[p], times[p]); FS.chmod(p, modes[p]); } catch (e) {}
   });
 }
 
@@ -770,7 +790,7 @@ self.onmessage = async function (ev) {
 
   if (msg.type === "save_state") {
     await moduleReadyPromise;
-    try { var s = makeSnapshot(); self.postMessage({ type: "result", id: msg.id, value: s }, [s]); }
+    try { var s = makeSnapshot(msg.all); self.postMessage({ type: "result", id: msg.id, value: s }, [s]); }
     catch (err) { self.postMessage({ type: "error", id: msg.id, message: errText(err) }); }
     return;
   }

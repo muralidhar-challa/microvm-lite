@@ -1,0 +1,339 @@
+diff --git a/blink/blink.c b/blink/blink.c
+index 0e36e1f..f6c5fdc 100644
+--- a/blink/blink.c
++++ b/blink/blink.c
+@@ -172,6 +172,9 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
+     PrintDiagnostics(m);
+   }
+ #ifdef __EMSCRIPTEN__
++  // Few programs check every allocation. This is why the others crash.
++  if (m->system->em_nomem && IsSignalSerious(sig))
++    WriteErrorString("out of memory\n");
+   // Only this guest process ends. The host process is home to all of them.
+   SysExitGroup(m, kMvlSignaled | sig);
+ #endif
+diff --git a/blink/machine.h b/blink/machine.h
+index 0323c5f..d6d39c4 100644
+--- a/blink/machine.h
++++ b/blink/machine.h
+@@ -337,6 +337,7 @@ struct System {
+   struct timespec em_alarm_interval;
+   char *em_cwd;               // or 0 for where the command started
+   int em_umask;
++  bool em_nomem;  // a request for memory was refused
+ #endif
+ #ifdef HAVE_THREADS
+   pthread_cond_t_ machines_cond;
+@@ -937,6 +938,10 @@ MICRO_OP_SAFE u8 Cpl(struct Machine *m) {
+   }
+ 
+ static inline u8 *FindHostPage(u64 entry) {
++#ifdef __EMSCRIPTEN__
++  // An address has 32 bits and is a multiple of 4096, so the entry can hold it.
++  return (u8 *)(uintptr_t)(entry & PAGE_TA);
++#endif
+   if (HasLinearMapping()) {
+     return (u8 *)(uintptr_t)(entry & PAGE_TA);
+   } else {
+diff --git a/blink/memory.c b/blink/memory.c
+index 78859aa..b2530b6 100644
+--- a/blink/memory.c
++++ b/blink/memory.c
+@@ -95,6 +95,9 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
+     } else {
+       // an anonymous page is being accessed for the first time
+       if ((page = AllocateAnonymousPage(m->system)) == -1) {
++#ifdef __EMSCRIPTEN__
++        m->system->em_nomem = true;
++#endif
+         m->segvcode = SEGV_MAPERR_LINUX;
+         entry = 0;
+         break;
+diff --git a/blink/memorymalloc.c b/blink/memorymalloc.c
+index e6a41d9..49ae711 100644
+--- a/blink/memorymalloc.c
++++ b/blink/memorymalloc.c
+@@ -67,6 +67,13 @@ void UnlockHostPages(void) {
+   UNLOCK(&g_allocator.lock);
+ }
+ 
++// Where the next page table entry starts. An address in the middle of what one
++// covers mustn't skip the start of what the next one does.
++static i64 NextEntry(i64 virt, int level) {
++  u64 size = (u64)1 << level;
++  return (virt & -size) + size;
++}
++
+ static void FillPage(void *p, int c) {
+   memset(p, c, 4096);
+ }
+@@ -75,6 +82,23 @@ static void ClearPage(void *p) {
+   FillPage(p, 0);
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// Pages must not take memory to keep track of, because then none could be let
++// go once it ran out. So the free ones are the list.
++static void PushFreePage(u8 *page) {
++  *(u8 **)page = (u8 *)g_allocator.pages;
++  g_allocator.pages = (struct HostPage *)page;
++}
++
++static u8 *PopFreePage(void) {
++  u8 *page;
++  if ((page = (u8 *)g_allocator.pages)) {
++    g_allocator.pages = *(struct HostPage **)page;
++    *(u8 **)page = 0;  // free pages are zero
++  }
++  return page;
++}
++#else
+ static struct HostPage *NewHostPage(void) {
+   return (struct HostPage *)malloc(sizeof(struct HostPage));
+ }
+@@ -82,7 +106,13 @@ static struct HostPage *NewHostPage(void) {
+ static void FreeHostPage(struct HostPage *hp) {
+   free(hp);
+ }
++#endif
+ 
++#ifdef __EMSCRIPTEN__
++static u64 TrackHostPage(u8 *ptr) {
++  return (uintptr_t)ptr;  // see FindHostPage()
++}
++#else
+ static u64 TrackHostPage(u8 *ptr) {
+   u64 entry;
+   if (HasLinearMapping()) {
+@@ -107,6 +137,7 @@ static u64 TrackHostPage(u8 *ptr) {
+     return entry << 12;
+   }
+ }
++#endif
+ 
+ #ifdef __EMSCRIPTEN__
+ static size_t g_em_freepages;
+@@ -115,6 +146,52 @@ size_t EmFreePages(void) {
+   return g_em_freepages;
+ }
+ 
++// Pages come in blocks from malloc(). Where each one starts, and which block a
++// page is of, counted from 1.
++#define kBlockPages 64
++static u8 *g_blocks[0x80000000u / 4096 / kBlockPages + 1];
++static u16 g_blockof[0x80000000u / 4096];
++
++static u8 *NewBlock(void) {
++  u8 *p;
++  unsigned i, b = 1;
++  while (b < ARRAYLEN(g_blocks) && g_blocks[b]) ++b;
++  if (b == ARRAYLEN(g_blocks) ||
++      posix_memalign((void **)&p, 4096, kBlockPages * 4096)) {
++    return 0;
++  }
++  memset(p, 0, kBlockPages * 4096);
++  g_blocks[b] = p;
++  for (i = 0; i < kBlockPages; ++i) g_blockof[(uintptr_t)p / 4096 + i] = b;
++  return p;
++}
++
++// Gives the blocks that nobody has a page of back to malloc().
++void EmReleasePages(void) {
++  u8 *page, *next, **link;
++  static u8 unused[ARRAYLEN(g_blocks)];
++  memset(unused, 0, sizeof(unused));
++  for (page = (u8 *)g_allocator.pages; page; page = *(u8 **)page) {
++    ++unused[g_blockof[(uintptr_t)page / 4096]];
++  }
++  link = (u8 **)&g_allocator.pages;
++  for (page = *link; page; page = next) {
++    next = *(u8 **)page;
++    if (unused[g_blockof[(uintptr_t)page / 4096]] == kBlockPages) {
++      --g_em_freepages;
++      *link = next;
++    } else {
++      link = (u8 **)page;
++    }
++  }
++  for (unsigned b = 1; b < ARRAYLEN(g_blocks); ++b) {
++    if (unused[b] == kBlockPages) {
++      free(g_blocks[b]);
++      g_blocks[b] = 0;
++    }
++  }
++}
++
+ // The part of a file that goes into a page, and zeros after its end.
+ static void EmReadPage(u8 *page, int fd, i64 offset) {
+   ssize_t rc;
+@@ -127,16 +204,18 @@ static void EmReadPage(u8 *page, int fd, i64 offset) {
+ #endif
+ 
+ void FreeAnonymousPage(struct System *s, u8 *page) {
++#ifdef __EMSCRIPTEN__
++  PushFreePage(page);
++  ++g_em_freepages;
++#else
+   struct HostPage *h;
+   unassert((h = NewHostPage()));
+   LOCK(&g_allocator.lock);
+-#ifdef __EMSCRIPTEN__
+-  ++g_em_freepages;
+-#endif
+   h->page = page;
+   h->next = g_allocator.pages;
+   g_allocator.pages = h;
+   UNLOCK(&g_allocator.lock);
++#endif
+ }
+ 
+ static size_t GetBigSize(size_t n) {
+@@ -532,16 +611,33 @@ void FreeMachine(struct Machine *m) {
+   }
+ }
+ 
+-u64 AllocateAnonymousPage(struct System *s) {
++#ifdef __EMSCRIPTEN__
++static u64 AllocatePage(struct System *s, size_t keep) {
++  u8 *page;
++  unsigned i;
++  if ((page = PopFreePage())) {
++    --g_em_freepages;
++  } else {
++    // The emulator can't go on without memory for itself, so a program has to
++    // stop before that's needed.
++    if (!MvlMemoryFor(kBlockPages * 4096, keep) || !(page = NewBlock())) {
++      enomem();
++      return -1;
++    }
++    for (i = kBlockPages; i-- > 1;) PushFreePage(page + i * 4096);
++    g_em_freepages += kBlockPages - 1;
++  }
++  s->rss += 1;
++  return TrackHostPage(page) | PAGE_HOST | PAGE_U | PAGE_RW | PAGE_V;
++}
++#else
++static u64 AllocatePage(struct System *s, size_t keep) {
+   u8 *page;
+   size_t i, n;
+   struct HostPage *h;
+   LOCK(&g_allocator.lock);
+   if ((h = g_allocator.pages)) {
+     g_allocator.pages = h->next;
+-#ifdef __EMSCRIPTEN__
+-    --g_em_freepages;
+-#endif
+     UNLOCK(&g_allocator.lock);
+     page = h->page;
+     FreeHostPage(h);
+@@ -561,9 +657,6 @@ u64 AllocateAnonymousPage(struct System *s) {
+     h->next = g_allocator.pages;
+     g_allocator.pages = h;
+   }
+-#ifdef __EMSCRIPTEN__
+-  g_em_freepages += n - 1;
+-#endif
+   UNLOCK(&g_allocator.lock);
+ Finished:
+   s->rss += 1;
+@@ -571,10 +664,15 @@ Finished:
+   unassert(!(i & ~PAGE_TA));
+   return i | PAGE_HOST | PAGE_U | PAGE_RW | PAGE_V;
+ }
++#endif
++
++u64 AllocateAnonymousPage(struct System *s) {
++  return AllocatePage(s, MVL_KEEP_PAGES);
++}
+ 
+ u64 AllocatePageTable(struct System *s) {
+   u64 res;
+-  if ((res = AllocateAnonymousPage(s)) != -1) {
++  if ((res = AllocatePage(s, MVL_KEEP_TABLES)) != -1) {
+     s->memstat.tables += 1;
+     res &= ~PAGE_U;
+   }
+@@ -816,7 +914,7 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
+   unsigned pi, p1;
+   unassert(!(virt & 4095));
+   MEM_LOGF("RemoveVirtual(%#" PRIx64 ", %#" PRIx64 ")", virt, size);
+-  for (pde = 0, end = virt + size; virt < end; virt += (u64)1 << i) {
++  for (pde = 0, end = virt + size; virt < end; virt = NextEntry(virt, i)) {
+     for (pt = s->cr3, i = 39;; i -= 9) {
+       pi = p1 = (virt >> i) & 511;
+       pp = GetPageAddress(s, pt, i == 39) + pi * 8;
+@@ -1205,7 +1303,7 @@ StartOver:
+       if (i == 12 || !(pt & PAGE_V))
+         break;
+     }
+-    got += (u64)1 << i;
++    got = NextEntry(virt + got, i) - virt;
+     if ((pt & PAGE_V)) {
+       virt += got;
+       goto StartOver;
+@@ -1311,7 +1409,7 @@ static bool IsAnyAccessible(struct System *s, i64 virt, i64 size) {
+   u8 *mi;
+   i64 end;
+   u64 i, pt;
+-  for (end = virt + size; virt < end; virt += (u64)1 << i) {
++  for (end = virt + size; virt < end; virt = NextEntry(virt, i)) {
+     for (pt = s->cr3, i = 39;; i -= 9) {
+       mi = GetPageAddress(s, pt, i == 39) + ((virt >> i) & 511) * 8;
+       pt = LoadPte(mi);
+@@ -1332,7 +1430,7 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
+   u8 *mi;
+   i64 end;
+   u64 i, pt;
+-  for (end = virt + size; virt < end; virt += (u64)1 << i) {
++  for (end = virt + size; virt < end; virt = NextEntry(virt, i)) {
+     for (pt = s->cr3, i = 39;; i -= 9) {
+       mi = GetPageAddress(s, pt, i == 39) + ((virt >> i) & 511) * 8;
+       pt = LoadPte(mi);
+diff --git a/blink/syscall.c b/blink/syscall.c
+index 6a0d100..d05b174 100644
+--- a/blink/syscall.c
++++ b/blink/syscall.c
+@@ -2094,6 +2094,19 @@ static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
+   };
+ }
+ 
++// Programs that are told in time can say that they ran out of memory. What they
++// asked for before counts too, though they may not have used it yet.
++static bool HasMemoryFor(struct System *s, i64 size) {
++#ifdef __EMSCRIPTEN__
++  long reserved = MAX(0, s->memstat.reserved);
++  if (MvlMemoryFor(size + (u64)reserved * 4096, MVL_KEEP_MAPS)) return true;
++  s->em_nomem = true;
++  return false;
++#else
++  return true;
++#endif
++}
++
+ // Linux returns the exact break that was asked for, while mapping memory
+ // up to the next page boundary. glibc's malloc() depends on that, since it
+ // assumes that heap memory past the old break was obtained by someone else
+@@ -2111,7 +2124,11 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
+     if (addr > m->system->brk) {
+       size = addr - m->system->brk;
+       CleanseMemory(m->system, size);
+-      if (m->system->rss < GetMaxRss(m->system)) {
++      if (!IsFullyUnmapped(m->system, m->system->brk, size)) {
++        // mmap() got there first. The heap must not go over what it gave out.
++        LOGF("brk() ran into other memory");
++      } else if (m->system->rss < GetMaxRss(m->system) &&
++                 HasMemoryFor(m->system, size)) {
+         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
+           if (ReserveVirtual(m->system, m->system->brk, addr - m->system->brk,
+                              PAGE_FILE | PAGE_RW | PAGE_U | PAGE_XD, -1, 0, 0,
+@@ -2234,6 +2251,10 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
+          m->system->vss, GetMaxVss(m->system), size);
+     return enomem();
+   }
++  // address space that's only set aside takes no memory
++  if (((prot & PROT_WRITE) || !(flags & MAP_ANONYMOUS_LINUX)) &&
++      !HasMemoryFor(m->system, size))
++    return enomem();
+   if (flags & MAP_ANONYMOUS_LINUX) {
+     fildes = -1;
+     if ((flags & MAP_TYPE_LINUX) == MAP_FILE_LINUX) {
